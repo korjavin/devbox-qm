@@ -178,9 +178,15 @@ jobs:
           esac
           # Proves Traefik really completed an ACME order rather than serving
           # its self-signed default -- and that it did so against staging.
-          issuer=$(echo | openssl s_client -connect "$QM_HOST:443" \
-            -servername "$QM_HOST" 2>/dev/null | openssl x509 -noout -issuer)
-          echo "$issuer"
+          # Traefik only starts the order on the first TLS handshake, which is
+          # the curl above, so this needs its own wait.
+          for i in $(seq 1 24); do
+            issuer=$(echo | openssl s_client -connect "$QM_HOST:443" \
+              -servername "$QM_HOST" 2>/dev/null | openssl x509 -noout -issuer)
+            echo "$issuer"
+            if grep -qi staging <<<"$issuer"; then break; fi
+            sleep 10
+          done
           grep -qi staging <<<"$issuer"
 
       - name: Verify Portainer is routed and behind basic auth
