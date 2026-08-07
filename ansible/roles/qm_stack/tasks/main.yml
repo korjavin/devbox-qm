@@ -79,7 +79,9 @@
     _qm_minted_names: "{{ _qm_minted_names | default([]) + ([] if _found else [item]) }}"
   vars:
     _env_text: "{{ _qm_env_slurp.content | default('') | b64decode }}"
-    _found: "{{ _env_text | regex_search('^' ~ item ~ '=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
+    # "#?": in oidc mode the broker's secrets stay in .env commented out, so qm
+    # neither forwards nor warns about them and a switch back reuses them.
+    _found: "{{ _env_text | regex_search('^#?' ~ item ~ '=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
     # 64 hex chars, matching the CLI's own `openssl rand -hex 32`. Three of
     # these secrets are rejected by qm below 32 characters.
     _minted: "{{ lookup('password', '/dev/null length=64 chars=hexdigits') | lower }}"
@@ -91,7 +93,7 @@
 # JWK. Command lifted verbatim from the CLI's MINT_JWK (cli/src/secrets.ts).
 - name: Read back the existing AUTH_SIGNING_JWK
   set_fact:
-    _qm_existing_jwk: "{{ _env_text | regex_search('^AUTH_SIGNING_JWK=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
+    _qm_existing_jwk: "{{ _env_text | regex_search('^#?AUTH_SIGNING_JWK=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
   vars:
     _env_text: "{{ _qm_env_slurp.content | default('') | b64decode }}"
   no_log: true
@@ -127,6 +129,44 @@
       passed: "{{ qm_claude_code_oauth_token }}"
       file: cfg
       re: '"CLAUDE_CODE_OAUTH_TOKEN":\s*"([^"]+)"'
+    # The external IdP's client credentials (oidc mode). Same read-back
+    # contract, so a re-run that does not pass them keeps sign-in working, and
+    # so does a round trip through broker mode -- where the secret is parked as
+    # a comment in .env exactly like the broker's own keys are in oidc mode.
+    - name: OIDC_CLIENT_ID
+      passed: "{{ qm_oidc_client_id }}"
+      file: env
+      re: '^#?OIDC_CLIENT_ID=(.+)$'
+    - name: OIDC_CLIENT_SECRET
+      passed: "{{ qm_oidc_client_secret }}"
+      file: env
+      re: '^#?OIDC_CLIENT_SECRET=(.+)$'
+  no_log: true
+
+- name: Check the sign-in mode is usable
+  assert:
+    that:
+      - qm_auth_mode in ['broker', 'oidc']
+      - qm_auth_mode == 'broker' or (_qm_optional.OIDC_CLIENT_ID | length > 0 and _qm_optional.OIDC_CLIENT_SECRET | length > 0)
+      # Unlike the credentials, the endpoints are plain vars with nowhere to be
+      # read back from, so a re-run has to pass them. qm would reject the
+      # config anyway; this just fails before anything on the host changes.
+      - qm_auth_mode == 'broker' or ([qm_oidc_issuer, qm_oidc_auth_endpoint, qm_oidc_token_endpoint, qm_oidc_userinfo_endpoint, qm_oidc_jwks_uri] | select('eq', '') | list | length == 0)
+      # The portal's own boot check refuses production without one of these, so
+      # deploying without one gets a crash-looping portal instead of a portal
+      # that trusts the provider for everything. Fail here instead.
+      - qm_auth_mode == 'broker' or ([qm_oidc_allowed_email_domain, qm_oidc_allowed_emails, qm_oidc_expected_team_id] | reject('eq', '') | list | length > 0)
+    fail_msg: >-
+      qm_auth_mode must be "broker" or "oidc"; oidc mode additionally needs the
+      five qm_oidc_*_endpoint/issuer/jwks values on every run, plus
+      qm_oidc_client_id and qm_oidc_client_secret (those two survive in
+      {{ qm_deploy_dir }}/.env, including across a switch back to broker mode),
+      and exactly one trust boundary out of qm_oidc_allowed_email_domain,
+      qm_oidc_allowed_emails and qm_oidc_expected_team_id -- qm's portal has no
+      "let the identity provider decide everything" setting and refuses to
+      start without one of the three. Anything else leaves the portal with no
+      identity provider and nobody able to sign in.
+  # The credentials are in scope here.
   no_log: true
 
 - name: Settle AUTH_SIGNING_JWK
@@ -187,6 +227,18 @@
   environment:
     HOME: "{{ devbox_user_home }}"
   changed_when: true
+
+# `qm up` reconciles the services it is given and ignores the rest, so the
+# broker container survives a switch to oidc mode -- inert (the portal no longer
+# proxies it and it never had a host port) but confusing, and still holding the
+# auth.internal alias on traefik_proxy. Switching back re-creates it.
+- name: Remove the qm auth broker when the sign-in mode does not use it
+  command: docker rm -f qm-{{ qm_org }}-auth
+  register: _qm_auth_rm
+  # `docker rm -f` exits 0 even when there is nothing to remove (it only
+  # grumbles on stderr) and echoes the container name when there was.
+  changed_when: _qm_auth_rm.stdout | length > 0
+  when: "'auth' not in qm_services"
 
 # qm creates its own qm-<org> bridge network and attaches nothing else, so
 # Traefik cannot reach the portal until we join it to traefik_proxy. `qm up`

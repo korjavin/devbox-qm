@@ -305,7 +305,7 @@ A single un-doubled `$` in `PORTAINER_BASIC_AUTH` lets compose interpolate the b
 | portal | `qm-<org>-portal` | 18081 | **yes — `https://$qm_host`** |
 | web-ui | `qm-<org>-web-ui` | 18082 | no (the portal proxies it) |
 | admin | `qm-<org>-admin` | 18083 | no (the portal proxies it at `/admin/*`) |
-| auth | `qm-<org>-auth` | *(none)* | no (the portal proxies it at `/idp/*`) |
+| auth | `qm-<org>-auth` | *(none)* | no (the portal proxies it at `/idp/*`) — **broker mode only** |
 | postgres | `qm-<org>-pg` | *(none)* | no |
 
 The **portal is the only public front door**; it reverse-proxies web-ui and the auth broker. The host ports above are bound to `0.0.0.0` by the qm CLI with no option to change that — see the [threat model](#-threat-model--who-this-is-for).
@@ -316,10 +316,10 @@ qm's containers are created by `docker run` with no Traefik labels, so the docke
 
 ### Auth & email — read this before you expect sign-in to work
 
-qm's `portal` needs an identity provider. Two options, and neither is free:
+qm's `portal` needs an identity provider, and `qm_auth_mode` picks which one. Neither is free:
 
-* **with `auth`** (what this role does): qm's built-in email one-time-link broker. It needs a working email sender — `RESEND_API_KEY`, or `SMTP_HOST`/`SMTP_USERNAME`/`SMTP_PASSWORD` with `qm_email_transport: smtp`.
-* **without `auth`**: an external OIDC provider, which means supplying `OIDC_CLIENT_ID`/`OIDC_CLIENT_SECRET` and an allow-list yourself.
+* **`broker`** (default): qm's built-in email one-time-link service, the `auth` container. It needs a working email sender — `RESEND_API_KEY`, or `SMTP_HOST`/`SMTP_USERNAME`/`SMTP_PASSWORD` with `qm_email_transport: smtp`.
+* **`oidc`**: no `auth` container; the portal is a plain OIDC client of an external provider, and you supply the endpoints, a client id/secret and an allow-list. See [External OIDC](#external-oidc-qm_auth_modeoidc).
 
 `qm up` **refuses to start** with an empty `RESEND_API_KEY`, so if you do not pass `qm_resend_api_key` the role generates a random placeholder, prints a warning, and the stack boots anyway — the portal answers and TLS works, but **no sign-in email is ever delivered**. Same deal for `qm_anthropic_api_key`. Pass the real values and re-run to fix both:
 
@@ -333,6 +333,37 @@ ansible-playbook -i inventory.ini playbook.yml \
 ```
 
 Who may sign in is not optional — the broker refuses to start without an allow-list, since otherwise anybody with an inbox could sign in. Set `qm_auth_allowed_email_domain`, or leave it and let `qm_auth_allowed_emails` default to your `acme_email`.
+
+### External OIDC (`qm_auth_mode=oidc`)
+
+`qm_auth_mode: oidc` drops `auth` from `qm_services` and configures the portal as a generic OIDC client instead. That is qm's own supported shape for an external identity provider — it is *only* reachable by removing the broker, because the config validator rejects every `env.portal.OIDC_*` key while `auth` is in `services` ("derived from the built-in auth broker"). The role therefore templates the two blocks mutually exclusively.
+
+```bash
+ansible-playbook -i inventory.ini playbook.yml \
+  -e qm_host=qm.yourdomain.com \
+  -e qm_auth_mode=oidc \
+  -e qm_oidc_issuer=https://id.yourdomain.com \
+  -e qm_oidc_auth_endpoint=https://id.yourdomain.com/authorize \
+  -e qm_oidc_token_endpoint=https://id.yourdomain.com/api/oidc/token \
+  -e qm_oidc_userinfo_endpoint=https://id.yourdomain.com/api/oidc/userinfo \
+  -e qm_oidc_jwks_uri=https://id.yourdomain.com/.well-known/jwks.json \
+  -e qm_oidc_client_id=... -e qm_oidc_client_secret=... \
+  -e qm_oidc_allowed_email_domain=yourdomain.com   # or _allowed_emails / _expected_team_id
+```
+
+(The endpoint paths above are [pocket-id](https://github.com/pocket-id/pocket-id)'s; read your provider's `/.well-known/openid-configuration` for its own. The `qm_oidc_*` variables are documented in [`defaults/main.yml`](ansible/roles/qm_stack/defaults/main.yml).)
+
+Four things bite:
+
+* **The redirect URI is not configurable.** The portal derives it from `publicUrl` as `https://$qm_host/auth/callback`; register exactly that with the provider. PKCE (`S256`) is always added by the portal on top, and `OIDC_CLIENT_SECRET` is required even so — the portal refuses to start in production without it.
+* **A portal-side trust boundary is mandatory, and there is no "the provider decides everything" setting.** Both `qm up` and the portal's own boot check reject a production deployment with none of `OIDC_ALLOWED_EMAIL_DOMAIN`, `OIDC_ALLOWED_EMAILS` and `PORTAL_EXPECTED_TEAM_ID`; the role asserts the same thing before it touches the host. Pick one:
+  * `qm_oidc_allowed_email_domain` — one domain, any local part. The provider decides who inside it. Only one domain is supported.
+  * `qm_oidc_allowed_emails` — exact addresses. **Not** defaulted to the broker's list: an address the provider asserts but this list omits fails the login with *"account is not on the permitted email list"*, which reads like an outage rather than a policy.
+  * `qm_oidc_expected_team_id` — matched against the ID token's `https://slack.com/team_id` claim. This is the only way to hand the gate entirely to the provider for arbitrary addresses: assert that claim (pocket-id calls them custom claims) for everyone it lets through, and put the same value here.
+* **Identity is the email claim.** qm keys accounts (and therefore admin grants) by the verified sign-in email, so an existing account survives the switch only if the provider asserts the same address. Keep `qm_oidc_principal_claim: email` for that reason.
+* **The client id and secret live in `.env`, not `qm.config.jsonc`** — unlike `CLAUDE_CODE_OAUTH_TOKEN` both *are* names qm's docker backend forwards to the portal. That is also what carries them through a round trip via broker mode; the endpoints are ordinary variables and have to be passed on every `oidc` run (the role asserts that before it touches anything).
+
+**The switch is reversible in both directions and rotates nothing.** Re-running with `qm_auth_mode=broker` brings the `auth` container, the `docker.js` patch and the email env back; re-running with `oidc` returns. While `oidc` is on, the broker's `AUTH_SIGNING_JWK`, `AUTH_TOKEN_SECRET`, `AUTH_CLIENT_SECRET` and `RESEND_API_KEY` stay in `.env` **commented out** — qm skips comment lines, so they are neither forwarded to a container nor reported as unknown keys, while the role reads them back through the same `#?` prefix on the next run. The client id and secret are parked the same way while broker mode is on. Nothing is regenerated by a mode switch, so no session, sign-in link, connector credential or capability token is invalidated.
 
 ### Admins and the harness picker
 
@@ -358,7 +389,7 @@ None of this needs a counterpart in `bin/update-tools`: unlike the `docker.js` p
 ### Landmines the role works around
 
 * **`core` will not boot without `SANDBOX_BACKEND`.** It has no default outside dev mode and the container exits with `SANDBOX_BACKEND must be set explicitly in production`. The role sets it from `qm_sandbox_backend` (default `local`) in `env.core`.
-* **The portal rejects the docker backend's own auth wiring (upstream bug).** qm hardcodes the broker upstream as `http://auth:8080`, but the portal image refuses to boot unless `AUTH_BROKER_UPSTREAM` is lexically private (`localhost`, `*.internal`, `*.local`, `*.flycast`, RFC1918) — so `qm up` dies with `portal refusing to start`. Upstream never hits it: the CLI's own docker scaffold ships neither portal nor auth, and `env.portal` overrides are rejected at config-parse time. The role therefore **installs the CLI into `~/qm-deploy` and rewrites that one string** to `qm_auth_alias` (default `auth.internal`), then attaches the auth container to `traefik_proxy` under that alias so the name resolves. `update-tools qm` re-applies both. Drop it once upstream fixes the backend.
+* **The portal rejects the docker backend's own auth wiring (upstream bug).** qm hardcodes the broker upstream as `http://auth:8080`, but the portal image refuses to boot unless `AUTH_BROKER_UPSTREAM` is lexically private (`localhost`, `*.internal`, `*.local`, `*.flycast`, RFC1918) — so `qm up` dies with `portal refusing to start`. Upstream never hits it: the CLI's own docker scaffold ships neither portal nor auth, and `env.portal` overrides are rejected at config-parse time. The role therefore **installs the CLI into `~/qm-deploy` and rewrites that one string** to `qm_auth_alias` (default `auth.internal`), then attaches the auth container to `traefik_proxy` under that alias so the name resolves. `update-tools qm` re-applies both. Both steps are broker-mode only — `qm_auth_mode=oidc` has no broker to reach. Drop it once upstream fixes the backend.
 * **A freshly scaffolded qm directory cannot `qm up`.** The docker target *requires* `sandbox.app`, and `qm up` then throws unless `sandbox.image` is pinned by digest. The supported fix is `qm sandbox publish`, which needs `docker buildx` plus a push-authorised registry (or `flyctl`). The role instead pins `qm_sandbox_image` to the `sandbox-base` digest the published package already ships. That satisfies the check and boots core; **agents cannot actually spawn sandboxes with it** — run `qm sandbox publish` and re-run the playbook to get that.
 * **`qm doctor` is not run.** On the docker target it insists on `flyctl` with a logged-in Fly account, and additionally makes live calls to Anthropic, Resend and Fly. `qm up` does not run it either, and does its own required-secret checks.
 * **The CLI's docker scaffold ships `services: ["core", "web-ui"]`** — no portal, so nothing to route. The role sets `core, web-ui, admin, portal, auth`; `admin` is not optional either, see [above](#admins-and-the-harness-picker).

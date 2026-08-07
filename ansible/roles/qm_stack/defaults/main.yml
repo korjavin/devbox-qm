@@ -27,9 +27,21 @@ qm_version: "latest"
 # network-only). Only the portal is routed publicly, through Traefik.
 qm_base_port: 18080
 
+# How people sign in.
+#   "broker" (default): qm's built-in email one-time-link service, the "auth"
+#     container. Needs a working email sender (qm_email_transport below).
+#   "oidc": no auth container; the portal is a plain OIDC client of the
+#     qm_oidc_* provider further down.
+# The mode only selects the services list and which env keys get templated. No
+# secret is rotated by a switch in either direction (the broker's keys are
+# parked as comments in .env while oidc is on, and read back through the same
+# "#?" prefix), so a re-run with the other value is a genuine rollback.
+qm_auth_mode: "broker"
+
 # Services to run. "core" is mandatory; "auth" requires "portal". The CLI's own
 # docker scaffold ships only ["core", "web-ui"] -- with no portal there is no
-# public front door for Traefik to route, so we add portal + auth.
+# public front door for Traefik to route, so we add portal, and the broker on
+# top of it in broker mode.
 #
 # LANDMINE: "admin" is not optional either, despite not being routed. The portal
 # mounts /admin and decides whether you may see it by calling
@@ -40,7 +52,9 @@ qm_base_port: 18080
 # as "you are not an admin", so it reads like an outage. It costs one container
 # and host port 18083 (bound like core/web-ui: open on the host, closed by the
 # cloud firewall -- see the threat model).
-qm_services: ["core", "web-ui", "admin", "portal", "auth"]
+qm_services: >-
+  {{ ["core", "web-ui", "admin", "portal"]
+     + (["auth"] if qm_auth_mode == "broker" else []) }}
 
 # Who gets org_admin on first boot, as "principal:org_admin[,principal:org_admin]"
 # (the principal is the verified sign-in email). Core seeds admin_grants from
@@ -114,6 +128,54 @@ qm_auth_email_from: "no-reply@{{ qm_host }}"
 # comma-separated address list is used, defaulting to the operator's ACME email.
 qm_auth_allowed_email_domain: ""
 qm_auth_allowed_emails: "{{ acme_email }}"
+
+# --- External identity provider (qm_auth_mode: oidc) ---------------------
+# Read only in oidc mode, and templated into env.portal in qm.config.jsonc --
+# where qm's config validator REFUSES every one of them while "auth" is in
+# services ("derived from the built-in auth broker", cli/src/config.ts), hence
+# the mode gate on the whole block.
+#
+# The redirect URI is NOT configurable: the portal derives it from publicUrl as
+# https://{{ qm_host }}/auth/callback. Register exactly that with the provider.
+# PKCE (S256) is always added by the portal, so the client may be public or
+# confidential, but a client secret is required either way (see below).
+qm_oidc_issuer: ""
+qm_oidc_auth_endpoint: ""
+qm_oidc_token_endpoint: ""
+qm_oidc_userinfo_endpoint: ""
+qm_oidc_jwks_uri: ""
+qm_oidc_client_id: ""
+# Rides in .env, not qm.config.jsonc: unlike CLAUDE_CODE_OAUTH_TOKEN this one
+# *is* a name qm's docker backend forwards to the portal (cli/src/secrets.ts),
+# and the portal refuses to start in production without it.
+qm_oidc_client_secret: ""
+qm_oidc_scopes: "openid email profile"
+# "email" or "sub". Keep "email": qm identities are keyed by the sign-in email,
+# so switching claims strands the existing accounts and their admin grants.
+qm_oidc_principal_claim: "email"
+# The trust boundary the portal enforces on top of whatever the provider does.
+# LANDMINE: it is not optional, and there is no "trust the IdP for everything"
+# value. `qm up` and the portal's own boot check both refuse a production
+# deployment unless exactly one of these three is set (plugins/portal:
+# "production requires OIDC_ALLOWED_EMAILS, OIDC_ALLOWED_EMAIL_DOMAIN, or
+# PORTAL_EXPECTED_TEAM_ID as an identity-provider trust boundary"), and the
+# role asserts the same thing before it touches the host. They are checked in
+# the order below; set one.
+#
+#   _domain     -- one domain, any local part. Delegates "who inside this
+#                  domain" to the provider. Only one domain is supported.
+#   _emails     -- comma-separated exact addresses. Deliberately NOT defaulted
+#                  to the broker's list: an address the provider asserts but
+#                  this list omits is refused with "account is not on the
+#                  permitted email list", which reads like an outage.
+#   _team_id    -- matched against the ID token's "https://slack.com/team_id"
+#                  claim. The only way to let the provider be the sole
+#                  gatekeeper for arbitrary addresses: assert that claim for
+#                  everyone it lets through (pocket-id calls these custom
+#                  claims) and put the same value here.
+qm_oidc_allowed_email_domain: ""
+qm_oidc_allowed_emails: ""
+qm_oidc_expected_team_id: ""
 
 # Core's self-API URL, handed to agent sandboxes. Loopback is correct for this
 # single-host deployment; set a publicly reachable core URL if you ever wire up
