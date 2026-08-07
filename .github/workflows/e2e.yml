@@ -156,7 +156,9 @@ jobs:
               acme_caserver:"https://acme-staging-v02.api.letsencrypt.org/directory",
               portainer_host:$portainer,
               portainer_basic_auth:$auth,
-              qm_host:$qm}' > "$RUNNER_TEMP/extra-vars.json"
+              qm_host:$qm,
+              qm_admin_grants:"e2e-admin@example.invalid:org_admin"}' \
+            > "$RUNNER_TEMP/extra-vars.json"
           ansible-playbook -v -i "$RUNNER_TEMP/inventory.ini" \
             -e "@$RUNNER_TEMP/extra-vars.json" ansible/playbook.yml
 
@@ -212,9 +214,37 @@ jobs:
           # shellcheck disable=SC2086
           ssh $SSH_OPTS -i "$SSH_KEY" "root@$SERVER_IP" \
             "docker ps --format '{{.Names}}'" | tee "$RUNNER_TEMP/containers"
-          for c in traefik portainer stash qm-devbox-portal qm-devbox-core qm-devbox-pg; do
+          for c in traefik portainer stash qm-devbox-portal qm-devbox-core qm-devbox-pg \
+                   qm-devbox-admin; do
             grep -qx "$c" "$RUNNER_TEMP/containers" || { echo "missing: $c"; exit 1; }
           done
+
+      - name: Verify the admin grant and the harness picker were reconciled
+        timeout-minutes: 5
+        run: |
+          set -euxo pipefail
+          # Both are Postgres-only org config that the role writes over core's
+          # admin API after `qm up` -- the seeded grant proves ADMIN_GRANTS
+          # reached core, the harness list proves the signed PUT was accepted.
+          # shellcheck disable=SC2086
+          ssh $SSH_OPTS -i "$SSH_KEY" "root@$SERVER_IP" \
+            "docker exec qm-devbox-pg psql -U postgres -d qm -At \
+               -c \"select principal_id from admin_grants where role='org_admin'\" \
+               -c 'select json from approved_harness_configs'" \
+            | tee "$RUNNER_TEMP/qmconfig"
+          grep -qx 'e2e-admin@example.invalid' "$RUNNER_TEMP/qmconfig"
+          for h in pi claude codex opencode; do
+            grep -q "\"$h\"" "$RUNNER_TEMP/qmconfig" || { echo "not approved: $h"; exit 1; }
+          done
+          # The CLIs the extra harnesses spawn ship inside the core image; if an
+          # upstream bump ever drops one, this is where it shows up.
+          # shellcheck disable=SC2086
+          ssh $SSH_OPTS -i "$SSH_KEY" "root@$SERVER_IP" \
+            'docker exec qm-devbox-core sh -lc "
+               cd /app &&
+               ./node_modules/.bin/codex --version &&
+               ./node_modules/.bin/opencode --version &&
+               node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl/claude --version"'
 
       - name: Dump diagnostics
         if: failure()

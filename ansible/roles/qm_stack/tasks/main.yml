@@ -56,6 +56,15 @@
   when: _qm_env_stat.stat.exists
   no_log: true
 
+# `qm init` always leaves one behind, so this exists from the first run onwards.
+# Read for the same reason as .env: one credential can only live here (see
+# qm_claude_code_oauth_token) and must survive a re-run that does not pass it.
+- name: Read the existing qm.config.jsonc
+  slurp:
+    src: "{{ qm_deploy_dir }}/qm.config.jsonc"
+  register: _qm_cfg_slurp
+  no_log: true
+
 # Same contract as roles/infra_stacks: generated secrets are read back out of
 # the file on disk and reused verbatim, so a re-run never rotates them.
 # Rotating these invalidates live portal sessions, every stored connector
@@ -96,17 +105,28 @@
   when: not _qm_existing_jwk
 
 # Same read-back contract as the generated secrets above, minus the minting:
-# these two are optional, and a random placeholder would be actively harmful
-# (qm decides which harnesses have models by whether the provider key is set).
-# Unset stays unset and the templates omit the line entirely.
+# these are optional, and a random placeholder would be actively harmful (qm
+# decides which harnesses have models by whether the provider key is set). Unset
+# stays unset and the templates omit the line entirely. They come from different
+# files because qm's docker backend only forwards .env names it recognises as
+# secrets, and CLAUDE_CODE_OAUTH_TOKEN is not one -- it has to ride in env.core.
 - name: Preserve the optional harness credentials already on the host
   set_fact:
     _qm_optional: "{{ _qm_optional | default({}) | combine({item.name: (item.passed or _found)}) }}"
   vars:
-    _env_text: "{{ _qm_env_slurp.content | default('') | b64decode }}"
-    _found: "{{ _env_text | regex_search('^' ~ item.name ~ '=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
+    _text:
+      env: "{{ _qm_env_slurp.content | default('') | b64decode }}"
+      cfg: "{{ _qm_cfg_slurp.content | default('') | b64decode }}"
+    _found: "{{ _text[item.file] | regex_search(item.re, '\\1', multiline=True) | default([], true) | join }}"
   loop:
-    - { name: OPENAI_API_KEY, passed: "{{ qm_openai_api_key }}" }
+    - name: OPENAI_API_KEY
+      passed: "{{ qm_openai_api_key }}"
+      file: env
+      re: '^OPENAI_API_KEY=(.+)$'
+    - name: CLAUDE_CODE_OAUTH_TOKEN
+      passed: "{{ qm_claude_code_oauth_token }}"
+      file: cfg
+      re: '"CLAUDE_CODE_OAUTH_TOKEN":\s*"([^"]+)"'
   no_log: true
 
 - name: Settle AUTH_SIGNING_JWK
@@ -138,8 +158,10 @@
     group: "{{ devbox_user }}"
     # 0640, not 0644: env.core can carry CLAUDE_CODE_OAUTH_TOKEN, which qm's
     # docker backend refuses to forward from .env. Only the qm CLI (running as
-    # devbox_user) reads this file.
+    # devbox_user) reads this file. Same reason for the no_log -- `--diff` would
+    # otherwise print the token.
     mode: '0640'
+  no_log: true
 
 - name: Template the qm .env
   template:

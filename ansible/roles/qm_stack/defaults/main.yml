@@ -69,8 +69,9 @@ qm_anthropic_api_key: ""
 # --- Optional harness credentials ---------------------------------------
 # Never generated, never placeholdered: an invented key is worse than none,
 # because qm advertises a harness's models only when it believes the provider
-# key is present. Both are preserved across re-runs from the file on disk, like
-# every other value, so pasting one in by hand survives.
+# key is present. Both are read back out of the file the role wrote them to
+# (.env / qm.config.jsonc) and reused, like every other value here, so neither a
+# hand-pasted key nor a re-run that forgets to pass them loses anything.
 #
 # The codex harness runs the OpenAI CLI and cannot do browser OAuth in a
 # container, so without this codex is approved but offers no models.

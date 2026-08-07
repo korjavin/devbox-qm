@@ -31,10 +31,12 @@
       "SANDBOX_BACKEND": {{ qm_sandbox_backend | to_json }}{% if qm_admin_grants %},
       // Seeds admin_grants on first boot only (the table wins afterwards).
       // Not a name qm's docker backend forwards from .env, so it lives here.
-      "ADMIN_GRANTS": {{ qm_admin_grants | to_json }}{% endif %}{% if qm_claude_code_oauth_token %},
+      "ADMIN_GRANTS": {{ qm_admin_grants | to_json }}{% endif %}{% if _qm_optional.CLAUDE_CODE_OAUTH_TOKEN %},
       // Subscription auth for the claude harness. Same story: .env would drop
-      // it. This file is 0640 because of this line.
-      "CLAUDE_CODE_OAUTH_TOKEN": {{ qm_claude_code_oauth_token | to_json }}{% endif %}
+      // it. Read back out of this file on a re-run, so it survives a run that
+      // does not pass qm_claude_code_oauth_token. This file is 0640 because of
+      // this line.
+      "CLAUDE_CODE_OAUTH_TOKEN": {{ _qm_optional.CLAUDE_CODE_OAUTH_TOKEN | to_json }}{% endif %}
 
     }{% if 'auth' in qm_services %},
     "auth": {
