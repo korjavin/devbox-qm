@@ -135,8 +135,8 @@
     # a comment in .env exactly like the broker's own keys are in oidc mode.
     - name: OIDC_CLIENT_ID
       passed: "{{ qm_oidc_client_id }}"
-      file: cfg
-      re: '"OIDC_CLIENT_ID":\s*"([^"]+)"'
+      file: env
+      re: '^#?OIDC_CLIENT_ID=(.+)$'
     - name: OIDC_CLIENT_SECRET
       passed: "{{ qm_oidc_client_secret }}"
       file: env
@@ -148,10 +148,23 @@
     that:
       - qm_auth_mode in ['broker', 'oidc']
       - qm_auth_mode == 'broker' or (_qm_optional.OIDC_CLIENT_ID | length > 0 and _qm_optional.OIDC_CLIENT_SECRET | length > 0)
+      # Unlike the credentials, the endpoints are plain vars with nowhere to be
+      # read back from, so a re-run has to pass them. qm would reject the
+      # config anyway; this just fails before anything on the host changes.
+      - qm_auth_mode == 'broker' or ([qm_oidc_issuer, qm_oidc_auth_endpoint, qm_oidc_token_endpoint, qm_oidc_userinfo_endpoint, qm_oidc_jwks_uri] | select('eq', '') | list | length == 0)
+      # The portal's own boot check refuses production without one of these, so
+      # deploying without one gets a crash-looping portal instead of a portal
+      # that trusts the provider for everything. Fail here instead.
+      - qm_auth_mode == 'broker' or ([qm_oidc_allowed_email_domain, qm_oidc_allowed_emails, qm_oidc_expected_team_id] | reject('eq', '') | list | length > 0)
     fail_msg: >-
-      qm_auth_mode must be "broker" or "oidc"; oidc mode additionally needs
-      qm_oidc_client_id and qm_oidc_client_secret (or a previous run's values
-      still in {{ qm_deploy_dir }}). Anything else leaves the portal with no
+      qm_auth_mode must be "broker" or "oidc"; oidc mode additionally needs the
+      five qm_oidc_*_endpoint/issuer/jwks values on every run, plus
+      qm_oidc_client_id and qm_oidc_client_secret (those two survive in
+      {{ qm_deploy_dir }}/.env, including across a switch back to broker mode),
+      and exactly one trust boundary out of qm_oidc_allowed_email_domain,
+      qm_oidc_allowed_emails and qm_oidc_expected_team_id -- qm's portal has no
+      "let the identity provider decide everything" setting and refuses to
+      start without one of the three. Anything else leaves the portal with no
       identity provider and nobody able to sign in.
   # The credentials are in scope here.
   no_log: true

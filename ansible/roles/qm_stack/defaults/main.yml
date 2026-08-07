@@ -153,14 +153,29 @@ qm_oidc_scopes: "openid email profile"
 # "email" or "sub". Keep "email": qm identities are keyed by the sign-in email,
 # so switching claims strands the existing accounts and their admin grants.
 qm_oidc_principal_claim: "email"
-# Who may sign in, enforced by the portal on top of whatever the provider does.
-# Not optional: both `qm up` and the portal itself refuse a production
-# deployment with none of OIDC_ALLOWED_EMAIL_DOMAIN, OIDC_ALLOWED_EMAILS and
-# PORTAL_EXPECTED_TEAM_ID set. The domain wins when set; otherwise the
-# comma-separated address list is used, defaulting to the same allow-list the
-# broker mode uses so a mode switch does not silently widen or narrow access.
+# The trust boundary the portal enforces on top of whatever the provider does.
+# LANDMINE: it is not optional, and there is no "trust the IdP for everything"
+# value. `qm up` and the portal's own boot check both refuse a production
+# deployment unless exactly one of these three is set (plugins/portal:
+# "production requires OIDC_ALLOWED_EMAILS, OIDC_ALLOWED_EMAIL_DOMAIN, or
+# PORTAL_EXPECTED_TEAM_ID as an identity-provider trust boundary"), and the
+# role asserts the same thing before it touches the host. They are checked in
+# the order below; set one.
+#
+#   _domain     -- one domain, any local part. Delegates "who inside this
+#                  domain" to the provider. Only one domain is supported.
+#   _emails     -- comma-separated exact addresses. Deliberately NOT defaulted
+#                  to the broker's list: an address the provider asserts but
+#                  this list omits is refused with "account is not on the
+#                  permitted email list", which reads like an outage.
+#   _team_id    -- matched against the ID token's "https://slack.com/team_id"
+#                  claim. The only way to let the provider be the sole
+#                  gatekeeper for arbitrary addresses: assert that claim for
+#                  everyone it lets through (pocket-id calls these custom
+#                  claims) and put the same value here.
 qm_oidc_allowed_email_domain: ""
-qm_oidc_allowed_emails: "{{ qm_auth_allowed_emails }}"
+qm_oidc_allowed_emails: ""
+qm_oidc_expected_team_id: ""
 
 # Core's self-API URL, handed to agent sandboxes. Loopback is correct for this
 # single-host deployment; set a publicly reachable core URL if you ever wire up
