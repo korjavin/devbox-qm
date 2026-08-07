@@ -15,10 +15,6 @@ on:
         description: 'Skip the e2e run, only sweep orphaned qm-e2e-* servers'
         type: boolean
         default: false
-  # Iteration trigger for the branch this workflow was developed on. Drop it
-  # once feat/e2e is merged and gone; workflow_dispatch is the real entrypoint.
-  push:
-    branches: [feat/e2e]
   # Cleanup only -- the e2e job is skipped on this event, nothing is provisioned
   # and nothing is billed. This is what catches a server whose job was killed
   # before terraform destroy ran; without it the leak sits until someone
