@@ -434,9 +434,13 @@
 # Note that `qm doctor` is NOT run: on the docker target it insists on flyctl
 # with a logged-in Fly account, which this box has no reason to have. `qm up`
 # does not run doctor either, and does its own required-secret checks.
+#
+# Invoked through `node`, not the .bin/qm shim: the package ships dist/bin/qm.js
+# without its exec bit and npm does not add one, so right after the pristine
+# reinstall above the shim is EACCES until something chmods it.
 - name: Deploy the qm stack (qm up)
   command:
-    cmd: ./node_modules/.bin/qm up
+    cmd: node node_modules/@yc-software/qm/dist/bin/qm.js up
     chdir: "{{ qm_deploy_dir }}"
   become_user: "{{ devbox_user }}"
   environment:

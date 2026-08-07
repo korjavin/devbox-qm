@@ -31,4 +31,5 @@ override.tf.json
 .beads/proxieddb/
 
 # beads task db (local)
+.claude/
 .beads/

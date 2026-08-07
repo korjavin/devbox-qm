@@ -150,7 +150,7 @@ update_qm() {
                  && docker rm qm-overlay-tmp >/dev/null \
                  && python3 -c 'import pathlib,sys;gw=sys.argv[1];p=pathlib.Path("/opt/infra/qm-overrides/local-sandbox.ts");t=p.read_text().replace("`127.0.0.1:0:${AGENT_PORT}`","`"+gw+":0:${AGENT_PORT}`").replace("`http://127.0.0.1:${port}${path}`","`http://"+gw+":${port}${path}`");sys.exit("local-sandbox.ts patch anchors drifted - re-run the playbook") if "127.0.0.1:0:${AGENT_PORT}" in t or "http://127.0.0.1:${port}" in t else p.write_text(t)' "$GW" \
                  && qm_build_local_sandbox; }; } \
-            && ./node_modules/.bin/qm up); then
+            && node node_modules/@yc-software/qm/dist/bin/qm.js up); then
         log_error "qm up failed."
         return 1
     fi
