@@ -165,11 +165,17 @@ jobs:
           for i in $(seq 1 30); do
             code=$(curl -k -s -o "$RUNNER_TEMP/portal.html" -w '%{http_code}' \
               --max-time 20 "https://$QM_HOST/" || echo 000)
-            case "$code" in 2??|3??) break ;; esac
+            case "$code" in 2??|3??|401) break ;; esac
             sleep 10
           done
-          case "$code" in 2??|3??) ;; *) echo "portal returned $code"; exit 1 ;; esac
-          head -c 500 "$RUNNER_TEMP/portal.html"
+          head -c 500 "$RUNNER_TEMP/portal.html"; echo
+          # `/` unauthenticated is the portal's own 401 {"error":"sign in"}, so
+          # that body is the marker that qm answered rather than Traefik.
+          case "$code" in
+            2??|3??) ;;
+            401) grep -q 'sign in' "$RUNNER_TEMP/portal.html" ;;
+            *) echo "portal returned $code"; exit 1 ;;
+          esac
           # Proves Traefik really completed an ACME order rather than serving
           # its self-signed default -- and that it did so against staging.
           issuer=$(echo | openssl s_client -connect "$QM_HOST:443" \
