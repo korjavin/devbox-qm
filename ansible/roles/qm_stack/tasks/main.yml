@@ -147,7 +147,7 @@
   assert:
     that:
       - qm_auth_mode in ['broker', 'oidc']
-      - qm_auth_mode == 'broker' or (_qm_optional.OIDC_CLIENT_ID and _qm_optional.OIDC_CLIENT_SECRET)
+      - qm_auth_mode == 'broker' or (_qm_optional.OIDC_CLIENT_ID | length > 0 and _qm_optional.OIDC_CLIENT_SECRET | length > 0)
     fail_msg: >-
       qm_auth_mode must be "broker" or "oidc"; oidc mode additionally needs
       qm_oidc_client_id and qm_oidc_client_secret (or a previous run's values
@@ -214,6 +214,18 @@
   environment:
     HOME: "{{ devbox_user_home }}"
   changed_when: true
+
+# `qm up` reconciles the services it is given and ignores the rest, so the
+# broker container survives a switch to oidc mode -- inert (the portal no longer
+# proxies it and it never had a host port) but confusing, and still holding the
+# auth.internal alias on traefik_proxy. Switching back re-creates it.
+- name: Remove the qm auth broker when the sign-in mode does not use it
+  command: docker rm -f qm-{{ qm_org }}-auth
+  register: _qm_auth_rm
+  # `docker rm -f` exits 0 even when there is nothing to remove (it only
+  # grumbles on stderr) and echoes the container name when there was.
+  changed_when: _qm_auth_rm.stdout | length > 0
+  when: "'auth' not in qm_services"
 
 # qm creates its own qm-<org> bridge network and attaches nothing else, so
 # Traefik cannot reach the portal until we join it to traefik_proxy. `qm up`
