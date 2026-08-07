@@ -24,7 +24,12 @@
   "skills": [],
 
   "env": {
-    "core": { "HARNESS": "pi" }{% if 'auth' in qm_services %},
+    // SANDBOX_BACKEND has no default outside dev: core throws on startup
+    // without it. See qm_sandbox_backend in defaults.
+    "core": {
+      "HARNESS": "pi",
+      "SANDBOX_BACKEND": {{ qm_sandbox_backend | to_json }}
+    }{% if 'auth' in qm_services %},
     "auth": {
       // Validated at config-parse time whenever "auth" is enabled: every qm
       // command fails to even load this file if it is not "resend" or "smtp".

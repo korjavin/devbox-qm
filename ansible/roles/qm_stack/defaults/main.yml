@@ -75,6 +75,13 @@ qm_public_api_url: "http://127.0.0.1:{{ qm_base_port }}"
 # pin the sandbox-base image the published package already ships instead: it
 # satisfies the digest check and boots core. Agents cannot actually spawn
 # sandboxes with it; run `qm sandbox publish` and re-run to get that.
+#
+# Separately, core hard-fails at startup ("SANDBOX_BACKEND must be set
+# explicitly in production") if this is unset -- it has no default outside dev.
+# "local" runs sandboxes as containers on this host, the only one of the three
+# (sprites/aws/local) that suits a single-box docker target; the other two are
+# hosted backends this machine has no credentials for.
+qm_sandbox_backend: "local"
 qm_sandbox_app: "{{ qm_org }}-sandboxes"
 qm_sandbox_image: "ghcr.io/yc-software/qm/sandbox-base@sha256:52cb44a6e9d166da20638c8ce55e3f423384f5557eba49915684cb8ed16e5873"
 
