@@ -30,6 +30,7 @@ NPM_PACKAGES="${NPM_PACKAGES:-@anthropic-ai/claude-code@latest @openai/codex@lat
 
 # qm application stack. Mirrors ansible/roles/qm_stack/defaults/main.yml.
 QM_DEPLOY_DIR="${QM_DEPLOY_DIR:-$HOME/qm-deploy}"
+QM_AUTH_ALIAS="${QM_AUTH_ALIAS:-auth.internal}"
 QM_VERSION="${QM_VERSION:-latest}"
 QM_ORG="${QM_ORG:-devbox}"
 
@@ -97,7 +98,14 @@ update_qm() {
         return 0
     fi
     log_info "Re-deploying qm from @yc-software/qm@${QM_VERSION} in ${QM_DEPLOY_DIR}..."
-    if ! (cd "$QM_DEPLOY_DIR" && npm exec --yes "--package=@yc-software/qm@${QM_VERSION}" -- qm up); then
+    # Reinstalling drops the auth-broker patch roles/qm_stack applies to the
+    # docker backend (see qm_auth_alias), so re-apply it before `qm up` or the
+    # portal refuses to start. Re-run the playbook if this ever stops matching.
+    if ! (cd "$QM_DEPLOY_DIR" \
+            && npm install --no-audit --no-fund --save-exact "@yc-software/qm@${QM_VERSION}" \
+            && sed -i "s|\"http://auth:8080\"|\"http://${QM_AUTH_ALIAS}:8080\"|" \
+                 node_modules/@yc-software/qm/dist/src/backends/docker.js \
+            && ./node_modules/.bin/qm up); then
         log_error "qm up failed."
         return 1
     fi
@@ -107,6 +115,9 @@ update_qm() {
         docker network connect traefik_proxy "qm-${QM_ORG}-portal" 2>/dev/null \
             && log_info "Re-attached qm-${QM_ORG}-portal to traefik_proxy." \
             || log_info "qm-${QM_ORG}-portal already on traefik_proxy."
+        docker network connect --alias "$QM_AUTH_ALIAS" traefik_proxy "qm-${QM_ORG}-auth" 2>/dev/null \
+            && log_info "Re-attached qm-${QM_ORG}-auth as ${QM_AUTH_ALIAS}." \
+            || log_info "qm-${QM_ORG}-auth already on traefik_proxy."
     fi
     log_success "qm stack updated!"
 }

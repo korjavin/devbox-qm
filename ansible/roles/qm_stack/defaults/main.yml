@@ -52,6 +52,20 @@ qm_smtp_host: ""
 qm_smtp_username: ""
 qm_smtp_password: ""
 
+# LANDMINE (upstream bug): qm's docker backend hardcodes the broker upstream as
+# http://auth:8080, but the portal image refuses to boot unless
+# AUTH_BROKER_UPSTREAM addresses a "private-network host" -- and that check is
+# purely lexical (localhost, *.localhost, *.local, *.internal, *.flycast, or an
+# RFC1918/loopback literal). A bare "auth" fails all of them, so `qm up` dies
+# with "portal exited before becoming ready". Upstream never hits it because the
+# CLI's own docker scaffold ships neither portal nor auth, and env.portal
+# overrides are rejected at config-parse time ("derived from the built-in auth
+# broker"), so there is no supported way around it. The role therefore installs
+# the CLI into the deployment dir and rewrites that one string to the name
+# below, then gives the auth container a matching docker network alias.
+# Delete both once the docker backend uses a private-network name upstream.
+qm_auth_alias: "auth.internal"
+
 # Sender for the sign-in links. Must parse as an address or "Name <a@b.c>".
 qm_auth_email_from: "no-reply@{{ qm_host }}"
 
@@ -75,6 +89,13 @@ qm_public_api_url: "http://127.0.0.1:{{ qm_base_port }}"
 # pin the sandbox-base image the published package already ships instead: it
 # satisfies the digest check and boots core. Agents cannot actually spawn
 # sandboxes with it; run `qm sandbox publish` and re-run to get that.
+#
+# Separately, core hard-fails at startup ("SANDBOX_BACKEND must be set
+# explicitly in production") if this is unset -- it has no default outside dev.
+# "local" runs sandboxes as containers on this host, the only one of the three
+# (sprites/aws/local) that suits a single-box docker target; the other two are
+# hosted backends this machine has no credentials for.
+qm_sandbox_backend: "local"
 qm_sandbox_app: "{{ qm_org }}-sandboxes"
 qm_sandbox_image: "ghcr.io/yc-software/qm/sandbox-base@sha256:52cb44a6e9d166da20638c8ce55e3f423384f5557eba49915684cb8ed16e5873"
 
