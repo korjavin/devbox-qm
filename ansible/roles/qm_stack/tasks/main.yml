@@ -63,6 +63,14 @@
     state: directory
     mode: '0755'
 
+# Not `creates:` -- that would pin the host to whatever version landed first and
+# silently ignore a bump of qm_docker_cli_version.
+- name: Read the installed static docker client version
+  command: /opt/infra/docker-cli/docker --version
+  register: _qm_docker_cli
+  changed_when: false
+  failed_when: false
+
 - name: Install the static docker client core runs
   unarchive:
     src: "https://download.docker.com/linux/static/stable/x86_64/docker-{{ qm_docker_cli_version }}.tgz"
@@ -74,7 +82,7 @@
       - docker/docker
     extra_opts:
       - --strip-components=1
-    creates: /opt/infra/docker-cli/docker
+  when: qm_docker_cli_version not in (_qm_docker_cli.stdout | default(''))
 
 # The socket is root:docker 0660 and that gid differs per host, so core's
 # --group-add below is computed, never hardcoded. Missing socket => this task's
@@ -279,6 +287,18 @@
         -f {% raw %}'{{ (index .IPAM.Config 0).Gateway }}'{% endraw %}
       register: _qm_docker_gw
       changed_when: false
+
+    # A daemon with a custom or IPv6-first default bridge can hand back
+    # something else, or nothing. An empty value would patch the overlay to
+    # publish on ":0:8080" and still satisfy the greps below, so check here.
+    - name: Check the gateway address is an IPv4 address
+      assert:
+        that: _qm_docker_gw.stdout | trim is match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+        fail_msg: >-
+          `docker network inspect bridge` returned
+          "{{ _qm_docker_gw.stdout | trim }}" as the gateway of the default
+          bridge. Sandbox ports are published there and core dials them there,
+          so the sandbox backend needs a real IPv4 address.
 
     - name: Extract local-sandbox.ts from the pinned core image
       shell:
