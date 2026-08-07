@@ -1,0 +1,277 @@
+---
+# End-to-end proof that this repo actually provisions a working devbox:
+# terraform up a real Hetzner box, point real DNS at it, run the real playbook,
+# check the qm portal answers over TLS, then destroy everything.
+#
+# Costs real money while it runs (~35 min on a cx33). Teardown is therefore the
+# point of this file, not an afterthought -- see the `if: always()` block at the
+# bottom and the cleanup-orphans job that sweeps up after a runner that died.
+name: e2e
+
+on:
+  workflow_dispatch:
+    inputs:
+      cleanup_only:
+        description: 'Skip the e2e run, only sweep orphaned qm-e2e-* servers'
+        type: boolean
+        default: false
+  # Iteration trigger for the branch this workflow was developed on. Drop it
+  # once feat/e2e is merged and gone; workflow_dispatch is the real entrypoint.
+  push:
+    branches: [feat/e2e]
+
+# Never cancel a run in flight: a cancelled job may skip its teardown steps and
+# leak a paid server. Queue instead.
+concurrency:
+  group: e2e
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    if: inputs.cleanup_only != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Run-scoped everything: two runs must never collide, and the names are
+      # what cleanup-orphans matches on.
+      QM_HOST: qm-e2e-${{ github.run_id }}.${{ vars.DEVBOX_BASE_DOMAIN }}
+      PORTAINER_HOST: port-qm-e2e-${{ github.run_id }}.${{ vars.DEVBOX_BASE_DOMAIN }}
+      BASE_DOMAIN: ${{ vars.DEVBOX_BASE_DOMAIN }}
+      # Read by terraform in every step below, apply *and* destroy. Never echoed.
+      TF_VAR_hcloud_token: ${{ secrets.HCLOUD_TOKEN }}
+      TF_VAR_server_name: qm-e2e-${{ github.run_id }}
+      TF_IN_AUTOMATION: '1'
+      SSH_OPTS: >-
+        -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+        -o ConnectTimeout=10 -o LogLevel=ERROR
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sanity-check required repo variables
+        run: |
+          set -euo pipefail
+          : "${BASE_DOMAIN:?DEVBOX_BASE_DOMAIN repo variable is not set}"
+          : "${ACME_EMAIL:?ACME_EMAIL repo variable is not set}"
+        env:
+          ACME_EMAIL: ${{ vars.ACME_EMAIL }}
+
+      - name: Generate an ephemeral ssh keypair
+        run: |
+          set -euo pipefail
+          ssh-keygen -t ed25519 -N '' -C "e2e-${GITHUB_RUN_ID}" -f "$RUNNER_TEMP/e2e_key"
+          # Exported for every later step, including terraform destroy: the
+          # variable has no default, so destroy needs it as much as apply does.
+          {
+            echo "SSH_KEY=$RUNNER_TEMP/e2e_key"
+            echo "TF_VAR_ssh_public_key=$(cat "$RUNNER_TEMP/e2e_key.pub")"
+          } >> "$GITHUB_ENV"
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: terraform init
+        working-directory: terraform
+        run: terraform init -input=false
+
+      - name: terraform apply
+        working-directory: terraform
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          terraform apply -input=false -auto-approve -var provider_choice=hetzner
+          echo "SERVER_IP=$(terraform output -raw server_ip)" >> "$GITHUB_ENV"
+
+      - name: Create Cloudflare DNS records
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          zone=$(printf '%s' "$BASE_DOMAIN" | awk -F. '{print $(NF-1)"."$NF}')
+          zone_id=$(curl -sS -H "Authorization: Bearer $CF_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/zones?name=$zone" \
+            | jq -r '.result[0].id // empty')
+          [ -n "$zone_id" ] || { echo "cloudflare zone $zone not found"; exit 1; }
+          for host in "$QM_HOST" "$PORTAINER_HOST"; do
+            # proxied=false is mandatory: ACME http-01 has to reach Traefik
+            # directly; an orange-cloud record terminates TLS at Cloudflare.
+            body=$(jq -n --arg n "$host" --arg c "$SERVER_IP" \
+              '{type:"A",name:$n,content:$c,ttl:60,proxied:false}')
+            resp=$(curl -sS -X POST \
+              "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records" \
+              -H "Authorization: Bearer $CF_API_TOKEN" \
+              -H 'Content-Type: application/json' --data "$body")
+            jq -e '.success' <<<"$resp" >/dev/null \
+              || { jq -c '.errors' <<<"$resp"; exit 1; }
+            echo "A $host -> $SERVER_IP"
+          done
+
+      - name: Wait for ssh and cloud-init
+        timeout-minutes: 10
+        run: |
+          set -euxo pipefail
+          for i in $(seq 1 60); do
+            # shellcheck disable=SC2086
+            if ssh $SSH_OPTS -i "$SSH_KEY" "root@$SERVER_IP" true; then break; fi
+            sleep 10
+          done
+          # Ubuntu's boot-time apt runs would otherwise fight the playbook for
+          # the dpkg lock.
+          # shellcheck disable=SC2086
+          ssh $SSH_OPTS -i "$SSH_KEY" "root@$SERVER_IP" 'cloud-init status --wait'
+
+      - name: Install ansible
+        run: |
+          set -euo pipefail
+          # The full `ansible` bundle, not ansible-core: roles/infra_stacks uses
+          # community.docker.
+          pipx install --include-deps ansible
+          ansible --version
+
+      - name: Run the playbook
+        timeout-minutes: 60
+        env:
+          ANSIBLE_HOST_KEY_CHECKING: 'False'
+          ACME_EMAIL: ${{ vars.ACME_EMAIL }}
+        run: |
+          set -euo pipefail
+          printf '[devbox]\n%s ansible_user=root ansible_ssh_private_key_file=%s\n' \
+            "$SERVER_IP" "$SSH_KEY" > "$RUNNER_TEMP/inventory.ini"
+          # Supplying portainer_basic_auth keeps roles/infra_stacks from
+          # generating one and printing the plaintext into this public log.
+          jq -n \
+            --arg qm "$QM_HOST" --arg portainer "$PORTAINER_HOST" \
+            --arg email "$ACME_EMAIL" \
+            --arg auth "admin:$(openssl passwd -apr1 "$(openssl rand -hex 16)")" \
+            '{devbox_user:"devbox",
+              acme_email:$email,
+              acme_caserver:"https://acme-staging-v02.api.letsencrypt.org/directory",
+              portainer_host:$portainer,
+              portainer_basic_auth:$auth,
+              qm_host:$qm}' > "$RUNNER_TEMP/extra-vars.json"
+          ansible-playbook -v -i "$RUNNER_TEMP/inventory.ini" \
+            -e "@$RUNNER_TEMP/extra-vars.json" ansible/playbook.yml
+
+      - name: Verify the qm portal answers over TLS
+        timeout-minutes: 10
+        run: |
+          set -euxo pipefail
+          # The playbook finishes before the images are pulled and the portal is
+          # listening, so this is a wait, not a probe.
+          for i in $(seq 1 30); do
+            code=$(curl -k -s -o "$RUNNER_TEMP/portal.html" -w '%{http_code}' \
+              --max-time 20 "https://$QM_HOST/" || echo 000)
+            case "$code" in 2??|3??) break ;; esac
+            sleep 10
+          done
+          case "$code" in 2??|3??) ;; *) echo "portal returned $code"; exit 1 ;; esac
+          head -c 500 "$RUNNER_TEMP/portal.html"
+          # Proves Traefik really completed an ACME order rather than serving
+          # its self-signed default -- and that it did so against staging.
+          issuer=$(echo | openssl s_client -connect "$QM_HOST:443" \
+            -servername "$QM_HOST" 2>/dev/null | openssl x509 -noout -issuer)
+          echo "$issuer"
+          grep -qi staging <<<"$issuer"
+
+      - name: Verify Portainer is routed and behind basic auth
+        timeout-minutes: 5
+        run: |
+          set -euxo pipefail
+          for i in $(seq 1 20); do
+            code=$(curl -k -s -o /dev/null -w '%{http_code}' --max-time 20 \
+              "https://$PORTAINER_HOST/" || echo 000)
+            if [ "$code" = 401 ]; then break; fi
+            sleep 10
+          done
+          [ "$code" = 401 ]
+
+      - name: Verify the expected containers are running
+        timeout-minutes: 5
+        run: |
+          set -euxo pipefail
+          # shellcheck disable=SC2086
+          ssh $SSH_OPTS -i "$SSH_KEY" "root@$SERVER_IP" \
+            "docker ps --format '{{.Names}}'" | tee "$RUNNER_TEMP/containers"
+          for c in traefik portainer stash qm-devbox-portal qm-devbox-core qm-devbox-pg; do
+            grep -qx "$c" "$RUNNER_TEMP/containers" || { echo "missing: $c"; exit 1; }
+          done
+
+      - name: Dump diagnostics
+        if: failure()
+        run: |
+          set -x
+          # shellcheck disable=SC2086
+          ssh $SSH_OPTS -i "$SSH_KEY" "root@$SERVER_IP" '
+            docker ps -a
+            for c in traefik qm-devbox-portal qm-devbox-core; do
+              echo "===== logs $c"; docker logs --tail 200 "$c" 2>&1 || true
+            done
+          ' || true
+
+      # --- teardown -------------------------------------------------------
+      # Both steps are independently if: always(), so neither can be skipped by
+      # the other failing, and the paid resource goes first.
+
+      - name: terraform destroy
+        if: always()
+        working-directory: terraform
+        timeout-minutes: 15
+        run: terraform destroy -input=false -auto-approve -var provider_choice=hetzner
+
+      - name: Delete Cloudflare DNS records
+        if: always()
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          zone=$(printf '%s' "$BASE_DOMAIN" | awk -F. '{print $(NF-1)"."$NF}')
+          zone_id=$(curl -sS -H "Authorization: Bearer $CF_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/zones?name=$zone" \
+            | jq -r '.result[0].id // empty')
+          [ -n "$zone_id" ] || { echo "cloudflare zone $zone not found"; exit 1; }
+          # Looked up by name rather than by an id stashed at create time, so a
+          # half-finished create step still gets cleaned up.
+          for host in "$QM_HOST" "$PORTAINER_HOST"; do
+            for id in $(curl -sS -H "Authorization: Bearer $CF_API_TOKEN" \
+              "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records?type=A&name=$host" \
+              | jq -r '.result[].id'); do
+              curl -sS -X DELETE \
+                "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records/$id" \
+                -H "Authorization: Bearer $CF_API_TOKEN" >/dev/null
+              echo "deleted A $host"
+            done
+          done
+
+  # Safety net for the runs where the runner died mid-job and terraform destroy
+  # never happened. Runs after every e2e (the 2h floor means it can never touch
+  # the run that just finished) and is dispatchable on its own with
+  # cleanup_only=true.
+  cleanup-orphans:
+    needs: [e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Delete qm-e2e-* hetzner resources older than 2h
+        env:
+          HCLOUD_TOKEN: ${{ secrets.HCLOUD_TOKEN }}
+        run: |
+          set -euo pipefail
+          cutoff=$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          api() { curl -sS -H "Authorization: Bearer $HCLOUD_TOKEN" "$@"; }
+          # Servers cost money; firewalls and ssh keys are free but the project
+          # has a hard cap on them, so a leaked one eventually breaks apply.
+          for kind in servers firewalls ssh_keys; do
+            api "https://api.hetzner.cloud/v1/$kind?per_page=50" \
+              | jq -r --arg cutoff "$cutoff" --arg kind "$kind" \
+                '.[$kind][] | select(.name | startswith("qm-e2e-"))
+                 | select(.created < $cutoff) | "\(.id) \(.name)"' \
+            | while read -r id name; do
+                echo "deleting $kind $name ($id)"
+                api -X DELETE "https://api.hetzner.cloud/v1/$kind/$id" >/dev/null
+              done
+          done
