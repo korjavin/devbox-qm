@@ -79,7 +79,9 @@
     _qm_minted_names: "{{ _qm_minted_names | default([]) + ([] if _found else [item]) }}"
   vars:
     _env_text: "{{ _qm_env_slurp.content | default('') | b64decode }}"
-    _found: "{{ _env_text | regex_search('^' ~ item ~ '=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
+    # "#?": in oidc mode the broker's secrets stay in .env commented out, so qm
+    # neither forwards nor warns about them and a switch back reuses them.
+    _found: "{{ _env_text | regex_search('^#?' ~ item ~ '=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
     # 64 hex chars, matching the CLI's own `openssl rand -hex 32`. Three of
     # these secrets are rejected by qm below 32 characters.
     _minted: "{{ lookup('password', '/dev/null length=64 chars=hexdigits') | lower }}"
@@ -91,7 +93,7 @@
 # JWK. Command lifted verbatim from the CLI's MINT_JWK (cli/src/secrets.ts).
 - name: Read back the existing AUTH_SIGNING_JWK
   set_fact:
-    _qm_existing_jwk: "{{ _env_text | regex_search('^AUTH_SIGNING_JWK=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
+    _qm_existing_jwk: "{{ _env_text | regex_search('^#?AUTH_SIGNING_JWK=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
   vars:
     _env_text: "{{ _qm_env_slurp.content | default('') | b64decode }}"
   no_log: true
@@ -127,6 +129,31 @@
       passed: "{{ qm_claude_code_oauth_token }}"
       file: cfg
       re: '"CLAUDE_CODE_OAUTH_TOKEN":\s*"([^"]+)"'
+    # The external IdP's client credentials (oidc mode). Same read-back
+    # contract, so a re-run that does not pass them keeps sign-in working, and
+    # so does a round trip through broker mode -- where the secret is parked as
+    # a comment in .env exactly like the broker's own keys are in oidc mode.
+    - name: OIDC_CLIENT_ID
+      passed: "{{ qm_oidc_client_id }}"
+      file: cfg
+      re: '"OIDC_CLIENT_ID":\s*"([^"]+)"'
+    - name: OIDC_CLIENT_SECRET
+      passed: "{{ qm_oidc_client_secret }}"
+      file: env
+      re: '^#?OIDC_CLIENT_SECRET=(.+)$'
+  no_log: true
+
+- name: Check the sign-in mode is usable
+  assert:
+    that:
+      - qm_auth_mode in ['broker', 'oidc']
+      - qm_auth_mode == 'broker' or (_qm_optional.OIDC_CLIENT_ID and _qm_optional.OIDC_CLIENT_SECRET)
+    fail_msg: >-
+      qm_auth_mode must be "broker" or "oidc"; oidc mode additionally needs
+      qm_oidc_client_id and qm_oidc_client_secret (or a previous run's values
+      still in {{ qm_deploy_dir }}). Anything else leaves the portal with no
+      identity provider and nobody able to sign in.
+  # The credentials are in scope here.
   no_log: true
 
 - name: Settle AUTH_SIGNING_JWK

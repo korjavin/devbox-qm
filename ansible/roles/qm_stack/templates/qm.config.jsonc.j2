@@ -38,7 +38,28 @@
       // this line.
       "CLAUDE_CODE_OAUTH_TOKEN": {{ _qm_optional.CLAUDE_CODE_OAUTH_TOKEN | to_json }}{% endif %}
 
-    }{% if 'auth' in qm_services %},
+    }{% if 'auth' not in qm_services %},
+    // External identity provider (qm_auth_mode: oidc). Every key below is
+    // REJECTED at config-parse time while "auth" is in services -- qm derives
+    // them from the built-in broker instead -- so this block and that one are
+    // strictly exclusive. The redirect URI is not among them: the portal
+    // derives https://<publicUrl>/auth/callback and adds PKCE S256 itself.
+    // OIDC_CLIENT_SECRET is missing on purpose: it is a name qm forwards from
+    // .env to the portal, so it lives there.
+    "portal": {
+      "OIDC_ISSUER": {{ qm_oidc_issuer | to_json }},
+      "OIDC_AUTH_ENDPOINT": {{ qm_oidc_auth_endpoint | to_json }},
+      "OIDC_TOKEN_ENDPOINT": {{ qm_oidc_token_endpoint | to_json }},
+      "OIDC_USERINFO_ENDPOINT": {{ qm_oidc_userinfo_endpoint | to_json }},
+      "OIDC_JWKS_URI": {{ qm_oidc_jwks_uri | to_json }},
+      "OIDC_CLIENT_ID": {{ _qm_optional.OIDC_CLIENT_ID | to_json }},
+      "OIDC_SCOPES": {{ qm_oidc_scopes | to_json }},
+      "OIDC_PRINCIPAL_CLAIM": {{ qm_oidc_principal_claim | to_json }},
+      // One of these two is mandatory (the portal refuses to start in
+      // production without a trust boundary); the domain wins when set.
+      {% if qm_oidc_allowed_email_domain %}"OIDC_ALLOWED_EMAIL_DOMAIN": {{ qm_oidc_allowed_email_domain | to_json }}{% else %}"OIDC_ALLOWED_EMAILS": {{ qm_oidc_allowed_emails | to_json }}{% endif %}
+
+    }{% endif %}{% if 'auth' in qm_services %},
     "auth": {
       // Validated at config-parse time whenever "auth" is enabled: every qm
       // command fails to even load this file if it is not "resend" or "smtp".
