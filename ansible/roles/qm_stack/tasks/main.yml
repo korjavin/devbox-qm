@@ -247,6 +247,18 @@
         regexp: '^\s*"ANTHROPIC_API_KEY",\s*$'
         state: absent
 
+    # Both patch anchors are coupled to the pinned upstream version and fail
+    # SILENTLY on drift (claude harness would 401 again with no deploy error).
+    # Turn drift into a loud failure instead.
+    - name: Assert the overlay and mount patch actually applied
+      shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          ! grep -q '"ANTHROPIC_API_KEY"' /opt/infra/qm-overrides/claude-harness.ts
+          grep -q 'subscription-mode overlay' {{ qm_deploy_dir }}/node_modules/@yc-software/qm/dist/src/backends/docker.js
+      changed_when: false
+
 - name: Template qm.config.jsonc
   template:
     src: qm.config.jsonc.j2
