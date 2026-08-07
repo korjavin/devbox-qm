@@ -412,5 +412,32 @@ or just re-run the playbook. Pin a version with `qm_version` (Ansible) / `QM_VER
 
 ---
 
+## 🔐 Secret & Config Storage (local stash)
+
+Deployment inputs live in the **local stash** (`kv`, the loopback-only secret store from
+[Included Tooling](#-included-tooling--utilities)) on the operator's machine — never in this
+repo, never in committed defaults. On a re-provision or config change, values are read out of
+stash into the playbook's extra-vars at run time. The keys this deployment uses:
+
+| stash key | feeds | purpose |
+|---|---|---|
+| `secrets/hcloud-token` | Terraform | Hetzner API token |
+| `secrets/cf-dns-token` | CI / DNS scripts | Cloudflare DNS-edit token |
+| `secrets/devbox-base-domain` | hostnames | Base domain the devbox hosts live under |
+| `secrets/acme-email` | `acme_email` | Let's Encrypt account + broker-mode sign-in default |
+| `secrets/qm-allowed-emails` | `qm_auth_allowed_emails` | Broker mode only: comma-separated sign-in allowlist |
+| `secrets/qm-admin-grants` | `qm_admin_grants` | `email:org_admin[,...]` seed for the first qm admins |
+| `secrets/qm-oidc-client-id` | `qm_oidc_client_id` | OIDC mode: client id registered at the IdP |
+| `secrets/qm-oidc-client-secret` | `qm_oidc_client_secret` | OIDC mode: client secret |
+| `secrets/qm-oidc-team-id` | `qm_oidc_expected_team_id` | OIDC mode: required value of the ID-token claim `https://slack.com/team_id` (IdP-side gate, no qm email rules) |
+| `secrets/qm-devbox-portainer` | — | Generated Portainer basic-auth login (saved at first provision; not recoverable later) |
+| `secrets/claude-code-oauth-token` | `qm_claude_code_oauth_token` | Optional: `claude setup-token` output so the claude harness bills a subscription |
+| `secrets/qm-openai-api-key` | `qm_openai_api_key` | Optional: enables models in the codex harness |
+| `smtp/host` `smtp/port` `smtp/username` `smtp/password` `smtp/from` `smtp/from-name` | `qm_smtp_*`, `qm_auth_email_from` | Broker mode: SMTP relay for sign-in emails (STARTTLS required) |
+
+GitHub Actions (e2e) keeps its own copies as repo **secrets**: `HCLOUD_TOKEN`,
+`CLOUDFLARE_API_TOKEN`, `ACME_EMAIL` (secret, so it is masked in public logs), plus the
+non-sensitive `DEVBOX_BASE_DOMAIN` variable.
+
 ## 📄 License
 [MIT](LICENSE) © 2026 Ivan Korzhavin. Provided as-is — see the [threat model](#-threat-model--who-this-is-for) before running it.
