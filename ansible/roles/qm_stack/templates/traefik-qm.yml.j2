@@ -1,0 +1,25 @@
+# Managed by Ansible (roles/qm_stack). Read by Traefik's file provider, which
+# is watching /dynamic (see stacks/core-infra/docker-compose.yml).
+#
+# qm's containers are created by `qm up` with plain `docker run` and carry no
+# Traefik labels, so the docker provider never sees them. The portal is the
+# public front door -- it reverse-proxies web-ui and the /idp/* auth broker
+# itself -- so it is the only qm service routed. core (:{{ qm_base_port }}) and
+# web-ui (:{{ qm_base_port + 2 }}) stay on host ports behind the cloud firewall.
+#
+# NOTE: this addresses the container by name over traefik_proxy, which only
+# resolves because roles/qm_stack ran `docker network connect`.
+http:
+  routers:
+    qm-portal:
+      rule: "Host(`{{ qm_host }}`)"
+      entryPoints:
+        - websecure
+      service: qm-portal
+      tls:
+        certResolver: "{{ traefik_certresolver }}"
+  services:
+    qm-portal:
+      loadBalancer:
+        servers:
+          - url: "http://qm-{{ qm_org }}-portal:8080"

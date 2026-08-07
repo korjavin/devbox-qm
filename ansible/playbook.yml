@@ -1,0 +1,25 @@
+---
+- name: Provision Devbox Server & Infrastructure
+  hosts: devbox
+  become: yes
+  vars:
+    # Consumed by the system (creates it), docker, devtools, user_dotfiles and
+    # qm_stack roles. Override with -e devbox_user=yourname.
+    devbox_user: "devbox"
+    devbox_user_home: "/home/{{ devbox_user }}"
+    # Written by infra_stacks (bind-mounted into Traefik as /dynamic) and
+    # filled in by qm_stack, so it lives here rather than in one role's defaults.
+    traefik_dynamic_dir: /opt/infra/traefik-dynamic
+
+  roles:
+    - role: system
+    - role: docker
+    - role: devtools
+    - role: user_dotfiles
+    - role: infra_stacks
+    # The qm application stack. Off unless you give it a hostname to route, the
+    # same deal as portainer_host -- there is nothing sensible to default to and
+    # its OIDC issuer is derived from the public URL. Runs last: it needs
+    # docker, node, and the traefik_proxy network that infra_stacks creates.
+    - role: qm_stack
+      when: qm_host | length > 0

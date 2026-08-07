@@ -1,0 +1,148 @@
+---
+# The whole role is gated on qm_host in playbook.yml, so by the time we get
+# here we know where the portal is meant to live.
+
+- name: Ensure the qm deployment directory exists
+  file:
+    path: "{{ qm_deploy_dir }}"
+    state: directory
+    owner: "{{ devbox_user }}"
+    group: "{{ devbox_user }}"
+    mode: '0755'
+
+# `qm init` is not idempotent: it dies with exit 1 if qm.config.jsonc already
+# exists. It is fully non-interactive though (unlike `qm setup`, which hard-dies
+# without a TTY) and needs no network. We only want it for the parts we do not
+# template ourselves: sandbox/ (the deployment layer `qm up` uploads to core),
+# package.json, and the .codex deployment skill.
+- name: Scaffold the qm deployment (qm init)
+  command:
+    cmd: npm exec --yes --package=@yc-software/qm@{{ qm_version }} -- qm init . --org {{ qm_org | quote }} --target docker
+    chdir: "{{ qm_deploy_dir }}"
+    creates: "{{ qm_deploy_dir }}/qm.config.jsonc"
+  become_user: "{{ devbox_user }}"
+  environment:
+    HOME: "{{ devbox_user_home }}"
+
+- name: Check whether a qm .env already exists
+  stat:
+    path: "{{ qm_deploy_dir }}/.env"
+  register: _qm_env_stat
+
+- name: Read the existing qm .env
+  slurp:
+    src: "{{ qm_deploy_dir }}/.env"
+  register: _qm_env_slurp
+  when: _qm_env_stat.stat.exists
+  no_log: true
+
+# Same contract as roles/infra_stacks: generated secrets are read back out of
+# the file on disk and reused verbatim, so a re-run never rotates them.
+# Rotating these invalidates live portal sessions, every stored connector
+# credential and every issued capability token. `qm init` seeds some of them on
+# a first run (only for the services its own scaffold enables), which is why we
+# read the file after init rather than before.
+- name: Reuse the qm secrets already on the host, or generate them
+  set_fact:
+    _qm_secrets: "{{ _qm_secrets | default({}) | combine({item: (_found or _minted)}) }}"
+    # Which names had no value on disk, so the warning below can tell a freshly
+    # minted placeholder apart from a real key already sitting in .env.
+    _qm_minted_names: "{{ _qm_minted_names | default([]) + ([] if _found else [item]) }}"
+  vars:
+    _env_text: "{{ _qm_env_slurp.content | default('') | b64decode }}"
+    _found: "{{ _env_text | regex_search('^' ~ item ~ '=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
+    # 64 hex chars, matching the CLI's own `openssl rand -hex 32`. Three of
+    # these secrets are rejected by qm below 32 characters.
+    _minted: "{{ lookup('password', '/dev/null length=64 chars=hexdigits') | lower }}"
+  loop: "{{ qm_generated_secrets }}"
+  no_log: true
+
+# AUTH_SIGNING_JWK is the one required secret `qm init` does *not* generate: it
+# only mints the `openssl rand -hex 32` kind, and this one needs a P-256 private
+# JWK. Command lifted verbatim from the CLI's MINT_JWK (cli/src/secrets.ts).
+- name: Read back the existing AUTH_SIGNING_JWK
+  set_fact:
+    _qm_existing_jwk: "{{ _env_text | regex_search('^AUTH_SIGNING_JWK=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
+  vars:
+    _env_text: "{{ _qm_env_slurp.content | default('') | b64decode }}"
+  no_log: true
+
+- name: Generate the auth broker signing key (first run only)
+  command: >-
+    node -e "const {generateKeyPairSync}=require('node:crypto');process.stdout.write(JSON.stringify(generateKeyPairSync('ec',{namedCurve:'P-256'}).privateKey.export({format:'jwk'})))"
+  register: _qm_minted_jwk
+  changed_when: false
+  no_log: true
+  when: not _qm_existing_jwk
+
+- name: Settle AUTH_SIGNING_JWK
+  set_fact:
+    _qm_signing_jwk: "{{ _qm_existing_jwk or _qm_minted_jwk.stdout }}"
+  no_log: true
+
+# Only fires when the key really is a placeholder: nothing was passed in AND
+# nothing was found on disk, so the task above just minted random hex for it.
+- name: Warn about qm API keys that are random placeholders
+  debug:
+    msg: >-
+      {{ item.name }} is a generated placeholder ({{ item.var }} was not passed
+      in and {{ qm_deploy_dir }}/.env had no value for it). qm refuses to start
+      without a non-empty value, so the stack boots and the portal answers, but
+      {{ item.breaks }} until you set the real key and re-run the playbook.
+  loop:
+    - { name: ANTHROPIC_API_KEY, var: qm_anthropic_api_key, breaks: "every model call 401s",
+        skip: "{{ qm_anthropic_api_key | length > 0 }}" }
+    - { name: RESEND_API_KEY, var: qm_resend_api_key, breaks: "no sign-in email is ever delivered",
+        skip: "{{ qm_resend_api_key | length > 0 or qm_email_transport != 'resend' }}" }
+  when: not (item.skip | bool) and item.name in _qm_minted_names
+
+- name: Template qm.config.jsonc
+  template:
+    src: qm.config.jsonc.j2
+    dest: "{{ qm_deploy_dir }}/qm.config.jsonc"
+    owner: "{{ devbox_user }}"
+    group: "{{ devbox_user }}"
+    mode: '0644'
+
+- name: Template the qm .env
+  template:
+    src: env.j2
+    dest: "{{ qm_deploy_dir }}/.env"
+    owner: "{{ devbox_user }}"
+    group: "{{ devbox_user }}"
+    mode: '0600'
+  no_log: true
+
+# `qm up` pulls the digest-pinned images out of the npm package's manifest.json
+# and reconciles the whole stack -- it force-recreates every container, so it is
+# re-run safe but never "ok". Postgres is the exception: an existing
+# qm-<org>-pg container and its password (kept in ~/.config/qm) are preserved.
+# Note that `qm doctor` is NOT run: on the docker target it insists on flyctl
+# with a logged-in Fly account, which this box has no reason to have. `qm up`
+# does not run doctor either, and does its own required-secret checks.
+- name: Deploy the qm stack (qm up)
+  command:
+    cmd: npm exec --yes --package=@yc-software/qm@{{ qm_version }} -- qm up
+    chdir: "{{ qm_deploy_dir }}"
+  become_user: "{{ devbox_user }}"
+  environment:
+    HOME: "{{ devbox_user_home }}"
+  changed_when: true
+
+# qm creates its own qm-<org> bridge network and attaches nothing else, so
+# Traefik cannot reach the portal until we join it to traefik_proxy. `qm up`
+# recreates the container every run, which drops this, so it runs every time.
+- name: Attach the qm portal to the traefik_proxy network
+  command: docker network connect traefik_proxy qm-{{ qm_org }}-portal
+  register: _qm_net_connect
+  changed_when: _qm_net_connect.rc == 0
+  failed_when: _qm_net_connect.rc != 0 and 'already exists in network' not in _qm_net_connect.stderr
+
+# qm's containers are created by plain `docker run` with no Traefik labels, so
+# the docker provider will never see them. This is what the file provider added
+# to stacks/core-infra/docker-compose.yml is for.
+- name: Route {{ qm_host }} to the qm portal via Traefik's file provider
+  template:
+    src: traefik-qm.yml.j2
+    dest: "{{ traefik_dynamic_dir }}/qm.yml"
+    mode: '0644'

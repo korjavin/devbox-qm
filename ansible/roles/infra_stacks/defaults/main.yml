@@ -1,0 +1,23 @@
+---
+# All of these are overridable with -e / inventory vars.
+
+# Email Let's Encrypt uses for expiry notices. Set this to a real address.
+acme_email: "admin@example.com"
+traefik_certresolver: letsencrypt
+# Swap for https://acme-staging-v02.api.letsencrypt.org/directory when rebuilding
+# the same hostname repeatedly: production LE only issues 5 per week per hostname.
+acme_caserver: "https://acme-v02.api.letsencrypt.org/directory"
+# Host dir bind-mounted into Traefik as /dynamic (file provider). Defined in
+# playbook.yml too, because roles/qm_stack writes qm.yml into it.
+traefik_dynamic_dir: /opt/infra/traefik-dynamic
+
+# Hostname Traefik routes to. Point it at this box's public IP first.
+# (stash has no host: it is bound to 127.0.0.1 and not routed.)
+portainer_host: "portainer.localhost"
+
+# Traefik basic-auth in front of Portainer.
+portainer_basic_auth_user: admin
+# Leave empty to have an htpasswd string generated on first run (the generated
+# plaintext password is printed once). To supply your own, use the raw
+# `user:$2y$...` htpasswd output -- every `$` gets doubled for compose.
+portainer_basic_auth: ""

@@ -1,0 +1,97 @@
+---
+- name: Ensure /opt/infra and the Traefik dynamic-config directory exist
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /opt/infra
+    # Bind-mounted read-only at /dynamic in the traefik container. Traefik
+    # tolerates it being empty; roles/qm_stack fills it in later.
+    - "{{ traefik_dynamic_dir }}"
+
+- name: Create external proxy network for Traefik
+  docker_network:
+    name: traefik_proxy
+    state: present
+
+- name: Check whether /opt/infra/.env already exists
+  stat:
+    path: /opt/infra/.env
+  register: infra_env_stat
+
+- name: Read existing /opt/infra/.env
+  slurp:
+    src: /opt/infra/.env
+  register: infra_env_slurp
+  when: infra_env_stat.stat.exists
+
+# Generated secrets are read back out of the existing .env and reused verbatim.
+# Rotating STASH_SECRETS_KEY would orphan every secret already stored in stash.
+- name: Reuse the STASH_SECRETS_KEY already on the host, or generate one
+  set_fact:
+    _stash_secrets_key: "{{ _found if _found else lookup('password', '/dev/null length=48 chars=ascii_letters,digits') }}"
+  vars:
+    _env_text: "{{ infra_env_slurp.content | default('') | b64decode }}"
+    _found: "{{ _env_text | regex_search('^STASH_SECRETS_KEY=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
+  no_log: true
+
+- name: Reuse the PORTAINER_BASIC_AUTH already on the host
+  set_fact:
+    _existing_basic_auth: "{{ _env_text | regex_search('^PORTAINER_BASIC_AUTH=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
+  vars:
+    _env_text: "{{ infra_env_slurp.content | default('') | b64decode }}"
+
+- name: Generate a Portainer basic-auth password (first run only)
+  set_fact:
+    _portainer_basic_auth_password: "{{ lookup('password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+  when: not portainer_basic_auth and not _existing_basic_auth
+  no_log: true
+
+- name: Install htpasswd, used to bcrypt the generated Portainer password
+  apt:
+    name: apache2-utils
+    state: present
+  when: _portainer_basic_auth_password is defined
+
+- name: Hash the generated Portainer password
+  command: htpasswd -nbB {{ portainer_basic_auth_user | quote }} {{ _portainer_basic_auth_password | quote }}
+  register: _htpasswd
+  changed_when: false
+  no_log: true
+  when: _portainer_basic_auth_password is defined
+
+# `$` must be doubled inside a compose .env value or interpolation eats the
+# bcrypt hash before Traefik ever sees the label. Values read back out of an
+# existing .env are already doubled, so they are passed through untouched.
+- name: Settle the PORTAINER_BASIC_AUTH htpasswd string
+  set_fact:
+    _portainer_basic_auth: >-
+      {{ (portainer_basic_auth | replace('$', '$$')) if portainer_basic_auth
+         else (_existing_basic_auth if _existing_basic_auth
+               else (_htpasswd.stdout | trim | replace('$', '$$'))) }}
+
+- name: Show the generated Portainer password (shown once, not recoverable later)
+  debug:
+    msg: >-
+      Portainer basic auth generated: {{ portainer_basic_auth_user }} /
+      {{ _portainer_basic_auth_password }} -- save it now, only the bcrypt hash
+      is kept in /opt/infra/.env.
+  when: _portainer_basic_auth_password is defined
+
+- name: Template /opt/infra/.env
+  template:
+    src: env.j2
+    dest: /opt/infra/.env
+    mode: '0600'
+
+- name: Copy core infrastructure docker-compose.yml to /opt/infra
+  copy:
+    src: "{{ playbook_dir }}/../stacks/core-infra/docker-compose.yml"
+    dest: /opt/infra/docker-compose.yml
+    mode: '0644'
+
+- name: Start core infrastructure stack (Traefik + Portainer)
+  command: docker compose up -d
+  args:
+    chdir: /opt/infra

@@ -1,0 +1,95 @@
+---
+# The qm application stack (https://github.com/yc-software/qm), deployed with
+# the CLI's own `docker` hosting target. Everything here is overridable with -e.
+
+# REQUIRED to enable the role. Empty = the whole role is skipped (same pattern
+# as portainer_host). Point DNS at this box first: Traefik terminates TLS here
+# and the qm portal's OIDC issuer is derived from it.
+qm_host: ""
+
+# Org slug. Becomes orgId in qm.config.jsonc, prefixes every container
+# (qm-<org>-portal, qm-<org>-core, ...), the docker network and the volumes.
+# Must match /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/, <= 63 chars.
+qm_org: "devbox"
+
+# Where `qm init` scaffolds the deployment. Owned by devbox_user; the CLI also
+# keeps durable state (the generated Postgres password!) in ~/.config/qm.
+qm_deploy_dir: "{{ devbox_user_home }}/qm-deploy"
+
+# npm version of @yc-software/qm to resolve. "latest" is deliberate: the image
+# digests are pinned *inside* the package, so bumping the package is the only
+# way to update the stack. Pin it here to freeze a deployment.
+qm_version: "latest"
+
+# LANDMINE: qm's default basePort is 8080 and core binds basePort+0, but
+# core-infra already binds 127.0.0.1:8080 for stash. Moving the base is not
+# optional. Host ports used: core +0, portal +1, web-ui +2 (auth is
+# network-only). Only the portal is routed publicly, through Traefik.
+qm_base_port: 18080
+
+# Services to run. "core" is mandatory; "auth" requires "portal". The CLI's own
+# docker scaffold ships only ["core", "web-ui"] -- with no portal there is no
+# public front door for Traefik to route, so we add portal + auth. "admin" is
+# left out on purpose: it is another container and another port for a UI this
+# deployment does not route.
+qm_services: ["core", "web-ui", "portal", "auth"]
+
+# --- Secrets you should really supply -----------------------------------
+# Both of these are HARD-REQUIRED by `qm up`: it refuses to start core/auth if
+# they are empty. To keep a provision from failing on a box that has no keys
+# yet, the role generates a random placeholder and preserves it across re-runs
+# exactly like the real generated secrets. The stack then boots and the portal
+# answers, but model calls and sign-in emails fail with 401 until you set the
+# real value and re-run. The playbook prints a warning when a placeholder is used.
+qm_anthropic_api_key: ""
+
+# "resend" or "smtp" -- the auth broker's email transport. This is validated at
+# config-parse time whenever "auth" is enabled, so it can never be empty.
+qm_email_transport: "resend"
+qm_resend_api_key: ""
+# Only read when qm_email_transport is "smtp".
+qm_smtp_host: ""
+qm_smtp_username: ""
+qm_smtp_password: ""
+
+# Sender for the sign-in links. Must parse as an address or "Name <a@b.c>".
+qm_auth_email_from: "no-reply@{{ qm_host }}"
+
+# Who may sign in. The broker demands one of these -- without it anyone with an
+# inbox could sign in. The domain form wins when set; otherwise the
+# comma-separated address list is used, defaulting to the operator's ACME email.
+qm_auth_allowed_email_domain: ""
+qm_auth_allowed_emails: "{{ acme_email }}"
+
+# Core's self-API URL, handed to agent sandboxes. Loopback is correct for this
+# single-host deployment; set a publicly reachable core URL if you ever wire up
+# real (Fly) sandboxes. Not routed through Traefik -- see qm_base_port.
+qm_public_api_url: "http://127.0.0.1:{{ qm_base_port }}"
+
+# --- Sandbox pin --------------------------------------------------------
+# LANDMINE: the docker target *requires* sandbox.app (checked by `qm check`,
+# which `qm up` runs), and `qm up` then throws unless sandbox.image is pinned by
+# digest. A freshly scaffolded directory therefore cannot `qm up` at all. The
+# supported fix is `qm sandbox publish`, which needs docker buildx and a
+# push-authorised registry (or flyctl) -- too much for a provisioning run. We
+# pin the sandbox-base image the published package already ships instead: it
+# satisfies the digest check and boots core. Agents cannot actually spawn
+# sandboxes with it; run `qm sandbox publish` and re-run to get that.
+qm_sandbox_app: "{{ qm_org }}-sandboxes"
+qm_sandbox_image: "ghcr.io/yc-software/qm/sandbox-base@sha256:52cb44a6e9d166da20638c8ce55e3f423384f5557eba49915684cb8ed16e5873"
+
+# Secrets the role mints with `openssl rand -hex 32`-equivalent randomness and
+# then preserves verbatim on every re-run. Rotating any of them invalidates
+# live sessions, stored connector credentials and issued capability tokens.
+# The two placeholder API keys ride along so they get the same preservation.
+qm_generated_secrets:
+  - CORE_SIGNING_SECRET
+  - CAPABILITY_SECRET
+  - PORTAL_IDENTITY_SECRET
+  - CONNECTOR_SECRET_KEY
+  - SKILL_SIGNING_SECRET
+  - PORTAL_SESSION_SECRET
+  - AUTH_TOKEN_SECRET
+  - AUTH_CLIENT_SECRET
+  - ANTHROPIC_API_KEY
+  - RESEND_API_KEY
