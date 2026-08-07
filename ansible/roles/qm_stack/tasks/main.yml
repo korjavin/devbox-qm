@@ -423,14 +423,29 @@
     HOME: "{{ devbox_user_home }}"
   changed_when: true
 
-# Proves the whole sandbox chain from inside the container that uses it: the
-# mounted client binary runs, the socket is readable with the group core was
-# given, and the image sandboxes boot from is on the host. Anything short of
-# this surfaces as an agent claiming its machine is unreachable, mid-chat.
-- name: Smoke-test sandbox docker access from inside core
-  command: >-
-    docker exec qm-{{ qm_org }}-core
-    docker run --rm --label qm.sandbox=1 {{ qm_local_sandbox_image }} node --version
+# Everything the local backend does, done by hand from inside core: run the
+# mounted client against the host socket, start a sandbox container publishing
+# the agent port, and reach that port from core. The last step is the one this
+# deployment cannot assume -- it is the only thing standing between a green
+# deploy and an agent that says mid-chat that its machine is unreachable.
+- name: Smoke-test the sandbox path from inside core
+  shell:
+    executable: /bin/bash
+    cmd: |
+      set -euo pipefail
+      core=qm-{{ qm_org }}-core
+      probe() { docker exec "$core" docker "$@"; }
+      trap 'probe rm -f qm-sbx-probe >/dev/null 2>&1 || true' EXIT
+      probe rm -f qm-sbx-probe >/dev/null 2>&1 || true
+      probe run -d --name qm-sbx-probe -p {{ _qm_docker_gw.stdout | trim }}:0:8080 {{ qm_local_sandbox_image | quote }} >/dev/null
+      port=$(probe port qm-sbx-probe 8080/tcp | head -n1)
+      port=${port##*:}
+      for _ in $(seq 30); do
+        docker exec "$core" node -e 'fetch("http://{{ _qm_docker_gw.stdout | trim }}:"+process.argv[1]+"/health").then(r=>process.exit(r.status===200?0:1),()=>process.exit(1))' "$port" && exit 0
+        sleep 1
+      done
+      echo "core cannot reach the sandbox agent on {{ _qm_docker_gw.stdout | trim }}:${port}" >&2
+      exit 1
   changed_when: false
 
 # `qm up` reconciles the services it is given and ignores the rest, so the
