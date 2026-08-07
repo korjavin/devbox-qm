@@ -105,6 +105,14 @@ update_qm() {
             && npm install --no-audit --no-fund --save-exact "@yc-software/qm@${QM_VERSION}" \
             && sed -i "s|\"http://auth:8080\"|\"http://${QM_AUTH_ALIAS}:8080\"|" \
                  node_modules/@yc-software/qm/dist/src/backends/docker.js \
+            && python3 -c 'import pathlib;p=pathlib.Path("node_modules/@yc-software/qm/dist/src/backends/docker.js");s=p.read_text();a="        args.push(\"-v\", `${ctx.prefix}-coredata:/data`);";g="qm-overrides/claude-harness.ts"; r=a+"\n        if (existsSync(\"/opt/infra/qm-overrides/claude-harness.ts\")) args.push(\"-v\", \"/opt/infra/qm-overrides/claude-harness.ts:/app/src/harness/claude-harness.ts:ro\"); // devbox-qm: subscription-mode overlay";_=(a in s and g not in s) and p.write_text(s.replace(a,r,1))' \
+            && { [ ! -f /opt/infra/qm-overrides/claude-harness.ts ] || { \
+                 IMG=$(node -p "require('./node_modules/@yc-software/qm/manifest.json').services.core") \
+                 && { docker rm -f qm-overlay-tmp >/dev/null 2>&1 || true; } \
+                 && docker create --name qm-overlay-tmp "$IMG" >/dev/null \
+                 && docker cp qm-overlay-tmp:/app/src/harness/claude-harness.ts /opt/infra/qm-overrides/claude-harness.ts \
+                 && docker rm qm-overlay-tmp >/dev/null \
+                 && sed -i "/^\s*\"ANTHROPIC_API_KEY\",\s*$/d" /opt/infra/qm-overrides/claude-harness.ts; }; } \
             && ./node_modules/.bin/qm up); then
         log_error "qm up failed."
         return 1

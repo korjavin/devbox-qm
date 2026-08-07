@@ -27,6 +27,16 @@
 # From here on the CLI is run out of the deployment dir rather than with
 # `npm exec --package=...`: the docker backend needs the one-string patch below
 # and an npx cache directory is not a thing we can reliably reach into.
+#
+# The installed copy is removed first because `npm install` no-ops when the
+# version already matches -- it does NOT restore files patched by earlier runs.
+# Every patch below assumes a pristine base; a stale patch surviving here once
+# took core down (it kept re-deploying a broken docker.js run after run).
+- name: Remove the installed qm package so patches start from a pristine base
+  file:
+    path: "{{ qm_deploy_dir }}/node_modules/@yc-software/qm"
+    state: absent
+
 - name: Install the qm CLI into the deployment directory
   command:
     cmd: npm install --no-audit --no-fund --save-exact @yc-software/qm@{{ qm_version }}
@@ -43,6 +53,12 @@
     regexp: '"http://auth:8080"'
     replace: '"http://{{ qm_auth_alias }}:8080"'
   when: "'auth' in qm_services"
+
+- name: Mount the overlay into core (docker backend patch, no-op without overlay)
+  replace:
+    path: "{{ qm_deploy_dir }}/node_modules/@yc-software/qm/dist/src/backends/docker.js"
+    regexp: '(        args\.push\("-v", `\$\{ctx\.prefix\}-coredata:/data`\);)\n(?!        if \(existsSync\("/opt/infra/qm-overrides)'
+    replace: '\1\n        if (existsSync("/opt/infra/qm-overrides/claude-harness.ts")) args.push("-v", "/opt/infra/qm-overrides/claude-harness.ts:/app/src/harness/claude-harness.ts:ro"); // devbox-qm: subscription-mode overlay\n'
 
 - name: Check whether a qm .env already exists
   stat:
@@ -109,9 +125,10 @@
 # Same read-back contract as the generated secrets above, minus the minting:
 # these are optional, and a random placeholder would be actively harmful (qm
 # decides which harnesses have models by whether the provider key is set). Unset
-# stays unset and the templates omit the line entirely. They come from different
-# files because qm's docker backend only forwards .env names it recognises as
-# secrets, and CLAUDE_CODE_OAUTH_TOKEN is not one -- it has to ride in env.core.
+# stays unset and the templates omit the line entirely. All of them live in
+# .env: CLAUDE_CODE_OAUTH_TOKEN is not a name qm forwards on its own, so
+# qm.config.jsonc registers it as an operator secret under secretEnv.core
+# (a secret value in plain env.core is rejected by qm's validator).
 - name: Preserve the optional harness credentials already on the host
   set_fact:
     _qm_optional: "{{ _qm_optional | default({}) | combine({item.name: (item.passed or _found)}) }}"
@@ -127,8 +144,8 @@
       re: '^OPENAI_API_KEY=(.+)$'
     - name: CLAUDE_CODE_OAUTH_TOKEN
       passed: "{{ qm_claude_code_oauth_token }}"
-      file: cfg
-      re: '"CLAUDE_CODE_OAUTH_TOKEN":\s*"([^"]+)"'
+      file: env
+      re: '^#?CLAUDE_CODE_OAUTH_TOKEN=(.+)$'
     # The external IdP's client credentials (oidc mode). Same read-back
     # contract, so a re-run that does not pass them keeps sign-in working, and
     # so does a round trip through broker mode -- where the secret is parked as
@@ -189,6 +206,58 @@
     - { name: RESEND_API_KEY, var: qm_resend_api_key, breaks: "no sign-in email is ever delivered",
         skip: "{{ qm_resend_api_key | length > 0 or qm_email_transport != 'resend' }}" }
   when: not (item.skip | bool) and item.name in _qm_minted_names
+
+# The claude CLI prefers ANTHROPIC_API_KEY over CLAUDE_CODE_OAUTH_TOKEN, and
+# core passes both through to every claude child it spawns -- so the
+# placeholder key qm hard-requires (core refuses to BOOT without it, which is
+# why it cannot simply be dropped from core's env) shadows a real subscription
+# token and 401s every claude-harness turn. Fix: overlay core's
+# src/harness/claude-harness.ts (core runs its TS directly) with a copy whose
+# child-env passthrough list omits ANTHROPIC_API_KEY, bind-mounted over the
+# image file. The docker.js patch below only adds the mount when the overlay
+# file exists, so all of this is skipped for deployments without a token.
+- name: Subscription mode -- build the claude-harness overlay
+  when: (_qm_optional.CLAUDE_CODE_OAUTH_TOKEN | default('') | length) > 0
+  block:
+    - name: Read the pinned core image ref
+      command: node -p "require('{{ qm_deploy_dir }}/node_modules/@yc-software/qm/manifest.json').services.core"
+      register: _qm_core_image
+      changed_when: false
+
+    - name: Ensure the overlay directory exists
+      file:
+        path: /opt/infra/qm-overrides
+        state: directory
+        mode: '0755'
+
+    - name: Extract claude-harness.ts from the pinned core image
+      shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          docker rm -f qm-overlay-tmp >/dev/null 2>&1 || true
+          docker create --name qm-overlay-tmp {{ _qm_core_image.stdout | quote }} >/dev/null
+          docker cp qm-overlay-tmp:/app/src/harness/claude-harness.ts /opt/infra/qm-overrides/claude-harness.ts
+          docker rm qm-overlay-tmp >/dev/null
+      changed_when: true
+
+    - name: Drop ANTHROPIC_API_KEY from the claude child-env passthrough
+      lineinfile:
+        path: /opt/infra/qm-overrides/claude-harness.ts
+        regexp: '^\s*"ANTHROPIC_API_KEY",\s*$'
+        state: absent
+
+    # Both patch anchors are coupled to the pinned upstream version and fail
+    # SILENTLY on drift (claude harness would 401 again with no deploy error).
+    # Turn drift into a loud failure instead.
+    - name: Assert the overlay and mount patch actually applied
+      shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          ! grep -q '"ANTHROPIC_API_KEY"' /opt/infra/qm-overrides/claude-harness.ts
+          grep -q 'subscription-mode overlay' {{ qm_deploy_dir }}/node_modules/@yc-software/qm/dist/src/backends/docker.js
+      changed_when: false
 
 - name: Template qm.config.jsonc
   template:
