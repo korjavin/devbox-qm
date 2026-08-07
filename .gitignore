@@ -29,3 +29,6 @@ override.tf.json
 *.db
 .beads-credential-key
 .beads/proxieddb/
+
+# beads task db (local)
+.beads/
