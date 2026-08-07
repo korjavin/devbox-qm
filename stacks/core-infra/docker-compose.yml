@@ -1,0 +1,114 @@
+services:
+  # Traefik's docker provider only needs to list containers and read their
+  # labels, so it talks to the socket through this default-deny proxy instead
+  # of holding the socket itself. Everything except CONTAINERS stays off.
+  # (Portainer keeps its direct socket mount on purpose -- see #3.)
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:v0.4.2
+    container_name: docker-socket-proxy
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - CONTAINERS=1
+      - POST=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - socket_proxy
+
+  traefik:
+    image: traefik:v3.6
+    container_name: traefik
+    restart: unless-stopped
+    command:
+      - --providers.docker=true
+      - --providers.docker.endpoint=tcp://docker-socket-proxy:2375
+      - --providers.docker.exposedbydefault=false
+      # File provider for containers Traefik cannot label. qm's containers are
+      # created by `qm up` (plain `docker run`, no compose, no labels), so
+      # roles/qm_stack drops a router/service pair into this directory instead.
+      # Watched, so a re-templated file reloads without restarting Traefik.
+      - --providers.file.directory=/dynamic
+      - --providers.file.watch=true
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.http.tls=true
+      - --entrypoints.websecure.http.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}
+      - --certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL:?acme email required}
+      - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+      # Production LE allows 5 certs per exact hostname per week, which a couple
+      # of rebuilds of the same box will burn. Point this at the staging CA
+      # (https://acme-staging-v02.api.letsencrypt.org/directory) while iterating;
+      # its certs are untrusted by browsers but the issuance path is identical.
+      - --certificatesresolvers.letsencrypt.acme.caserver=${ACME_CASERVER:-https://acme-v02.api.letsencrypt.org/directory}
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - traefik_letsencrypt:/letsencrypt
+      # Host bind, not a named volume: ansible (and you) write files here.
+      - ${TRAEFIK_DYNAMIC_DIR:-/opt/infra/traefik-dynamic}:/dynamic:ro
+    networks:
+      - traefik_proxy
+      - socket_proxy
+    depends_on:
+      - docker-socket-proxy
+
+  portainer:
+    image: ${PORTAINER_IMAGE:-portainer/portainer-ce}:${PORTAINER_TAG:-lts}
+    container_name: ${PORTAINER_CONTAINER_NAME:-portainer}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+    networks:
+      - traefik_proxy
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=traefik_proxy"
+      - "traefik.http.routers.portainer.rule=Host(`${PORTAINER_HOST:?host required}`)"
+      - "traefik.http.routers.portainer.entrypoints=websecure"
+      - "traefik.http.routers.portainer.tls.certresolver=${TRAEFIK_CERTRESOLVER:-letsencrypt}"
+      - "traefik.http.services.portainer.loadbalancer.server.port=9000"
+      # Portainer owns a read-write docker.sock (= root on this host), so the
+      # router sits behind basic auth. Generate with:
+      #   htpasswd -nbB admin 'password'   ($ must be doubled to $$ in .env)
+      - "traefik.http.middlewares.portainer-auth.basicauth.users=${PORTAINER_BASIC_AUTH:?htpasswd user:hash required}"
+      - "traefik.http.routers.portainer.middlewares=portainer-auth"
+
+  # Not routed through Traefik: access control is the 127.0.0.1 bind below.
+  # bin/kv talks to http://127.0.0.1:8080 from the host only.
+  stash:
+    image: umputun/stash:master
+    container_name: stash
+    restart: unless-stopped
+    environment:
+      - APP_UID=1000
+      - STASH_DB=/srv/data/stash.db
+      - STASH_SECRETS_KEY=${STASH_SECRETS_KEY:?stash secrets key required}
+    volumes:
+      - stash_data:/srv/data
+    ports:
+      - "127.0.0.1:8080:8080"
+
+networks:
+  traefik_proxy:
+    name: traefik_proxy
+    external: true
+  # No gateway, no published ports: only Traefik can reach the socket proxy.
+  socket_proxy:
+    internal: true
+
+volumes:
+  traefik_letsencrypt:
+    name: traefik_letsencrypt
+  portainer_data:
+    name: portainer_data
+  stash_data:
+    name: stash_data

@@ -1,5 +1,357 @@
-# devbox-qm
+# devbox-qm — Devbox Infrastructure as Code (IaC) 🚀
 
-IaC for a personal AI devbox on Hetzner/DigitalOcean running the [qm](https://github.com/yc-software/qm) multiplayer agent harness behind Traefik. Ported from [devbox-infra](https://github.com/korjavin/devbox-infra).
+[![Terraform](https://img.shields.io/badge/Terraform-v1.5+-purple.svg)](https://www.terraform.io/)
+[![Ansible](https://img.shields.io/badge/Ansible-v2.15+-red.svg)](https://www.ansible.com/)
+[![Docker](https://img.shields.io/badge/Docker-v26+-blue.svg)](https://www.docker.com/)
+[![Traefik](https://img.shields.io/badge/Traefik-v3.6-00D3A9.svg)](https://traefik.io/)
+[![Portainer](https://img.shields.io/badge/Portainer-CE-13BEF9.svg)](https://www.portainer.io/)
 
-Work in progress.
+An **Infrastructure as Code (IaC)** repository for spinning up and provisioning a full-featured AI development machine from scratch on **Hetzner Cloud** or **DigitalOcean**, running the [**qm**](https://github.com/yc-software/qm) multiplayer agent harness as its application stack.
+
+Ported from [devbox-infra](https://github.com/korjavin/devbox-infra) — the devbox half (Terraform, Ansible, Traefik/Portainer/stash core infra, AI toolchain) is unchanged; `stacks/omniagent/` is replaced by the `qm_stack` Ansible role.
+
+**Read [🎯 Threat Model / Who This Is For](#-threat-model--who-this-is-for) before you deploy it.** This box is deliberately unsafe by design.
+
+---
+
+## 🎯 Threat Model / Who This Is For
+
+This is a **single-tenant personal devbox**. It is not a hardened or multi-tenant environment, and it is not trying to be.
+
+**The core tradeoff:** `agy` is hard-wired to `--dangerously-skip-permissions` ([`bin/agy`](bin/agy), plus the shell aliases in [`ansible/roles/user_dotfiles/tasks/main.yml`](ansible/roles/user_dotfiles/tasks/main.yml)). It runs as a member of the `docker` group — which is root-equivalent — on a host that also holds your Hetzner, Cloudflare and GitHub tokens (`stash`, `~/.config/gh`, `wrangler`). `claude` and `codex` are installed beside it with the same access.
+
+**A single prompt injection — from a fetched web page, a dependency README, an issue body — escalates to full cloud account takeover.** No sandbox stands between an agent and your credentials. That is the deal.
+
+That is a defensible tradeoff for a box whose owner understands it and accepts it. If you did not consciously opt into it, this repo is not for you.
+
+Other things you should know before running it:
+
+* **Supply chain.** `curl | bash` remains for [uv](https://astral.sh) and NodeSource — neither ships an apt repo — now at least under `set -o pipefail`. The 3 Go tools and 5 global npm packages in [`ansible/roles/devtools/defaults/main.yml`](ansible/roles/devtools/defaults/main.yml) intentionally track `latest`, because agent CLIs ship near-daily and pins rot faster than they protect. **A compromise of any of those 8 upstreams is root on the box.** Pinning is a one-line edit per tool in that file (and the matching `*_VERSION` / `NPM_PACKAGES` env vars for [`bin/update-tools`](bin/update-tools)) — set a real version, re-run the playbook. The toolchain now installs **per-user** into `~/.local` (nothing the agent runs needs root, and the devbox account is not in the `sudo` group) — but a compromised upstream still runs as the user that holds your cloud tokens, which is the part that matters.
+* **cloudflared is trust-on-first-use.** The `cloudflared-linux-amd64` binary is sha256-verified against `cloudflared_sha256` before landing in `~/.local/bin`, but Cloudflare publishes no checksum or signature file — the hash was recorded from a download. It defends against *later* tampering, not against a compromise at the moment of recording.
+* **Portainer holds a read-write `docker.sock`**, which is root on the host. It sits behind Traefik basic auth, but a Portainer compromise is still full host compromise. A socket-proxy was considered and declined *for Portainer specifically* — it needs broad socket access to manage stacks at all. Traefik is the opposite case and **no longer touches the socket**: it reads the container list through a default-deny `docker-socket-proxy` (`CONTAINERS=1`, everything else off) on an internal network.
+* **Membership in the `docker` group is still root-equivalent.** `docker run -v /:/host` is a short path from the agent to host root. Closing that needs rootless Docker, which this repo does not do.
+* **The qm stack inherits all of the above, and adds its own.** `ANTHROPIC_API_KEY` and `RESEND_API_KEY` are hard-required by `qm up`, so when you do not supply them the role writes a **random placeholder** rather than failing the provision: the portal comes up and answers, but model calls 401 and no sign-in email is ever delivered. The playbook prints a warning naming each one. Separately, `qm up` publishes core on host port `18080` and web-ui on `18082` bound to `0.0.0.0` — the qm CLI offers no way to bind them to loopback. Nothing but the cloud firewall (which opens only 22/80/443 and the mosh range) stands between core's API and the internet. **If you change `allowed_ssh_cidrs` or the firewall rules, check those two ports.**
+* **SSH is open to the internet by default.** `allowed_ssh_cidrs` exists but defaults to `["0.0.0.0/0", "::/0"]` — it is opt-in hardening, not a fix on its own. Password auth is off and fail2ban is installed (`harden_ssh: true`, [`ansible/roles/system/defaults/main.yml`](ansible/roles/system/defaults/main.yml)).
+
+> A previous `claude-ivan` "sandbox" alias was removed: its `bwrap --dev-bind / /` bind-mounted the whole filesystem read-write and only swapped `~/.claude`. It read like isolation and was not. Nothing replaced it — there is no sandbox here.
+
+---
+
+## 📐 System Architecture
+
+```
+                                  ┌───────────────────────────────────────────────┐
+                                  │      Terraform (Hetzner Cloud / DigitalOcean) │
+                                  └───────────────────────┬───────────────────────┘
+                                                          │ 1. Provisions Compute Instance & Firewall
+                                                          ▼
+                                  ┌───────────────────────────────────────────────┐
+                                  │           Ansible Provisioner Playbook         │
+                                  └───────────────────────┬───────────────────────┘
+                                                          │ 2. Deploys Environment & Runtimes
+        ┌─────────────────────────────────────────────────┼─────────────────────────────────────────────────┐
+        ▼                                                 ▼                                                 ▼
+┌──────────────────────────────┐        ┌──────────────────────────────┐        ┌──────────────────────────────┐
+│  AI & Developer CLI Suite    │        │ Your Dotfiles (all opt-in,   │        │  Decoupled Core Infrastructure│
+├──────────────────────────────┤        │ OFF unless you pass a repo)  │        ├──────────────────────────────┤
+│ • Claude Code (@anthropic)   │        ├──────────────────────────────┤        │ • Traefik v3 Reverse Proxy   │
+│ • Antigravity CLI (agy YOLO) │        │ • System Dotfiles (yadm)     │        │   (Automatic Let's Encrypt   │
+│ • Codex CLI (@openai)        │        │   -e dotfiles_repo=...       │        │    HTTP->HTTPS Certificates) │
+│ • Jules CLI (@google)        │        │ • Neovim Config              │        │ • Portainer CE               │
+│ • Cloudflare CLI (cloudflared)│       │   -e nvim_repo=...           │        │   (Container & Stack UI)     │
+│ • Cloudflare Workers (wrangler│       │ • Claude Skills Framework    │        │ • Shared `traefik_proxy` Net │
+│ • Task Manager: beads (bd)   │        │   -e claude_skills_repo=...  │        └──────────────┬───────────────┘
+│ • Go utilities: ralphex,     │        │ • Shell Customizations       │                       │ Routes Apps
+│   revdiff                    │        │ • Docker Container Logrotate │                       ▼
+│ • VCS CLI: gh, glab          │        └──────────────────────────────┘        ┌──────────────────────────────┐
+│ • Dev Runtimes: Go, Node 24, │                                                │      qm Application Stack    │
+│   uv, curl, npm, pnpm        │                                                ├──────────────────────────────┤
+│ • Remote Shell: mosh + tmux  │                                                │ qm-<org>-portal  (front door)│
+│ • Updater: bin/update-tools  │                                                │ qm-<org>-web-ui / -auth      │
+└──────────────────────────────┘                                                │ qm-<org>-core   / -pg        │
+                                                                                └──────────────────────────────┘
+```
+
+---
+
+## 📂 Repository Structure
+
+```
+.
+├── bin/                      # Custom Executable Utility Scripts
+│   ├── update-tools          # One-shot updater script for all CLI tools
+│   ├── kv                    # CLI helper for the loopback-only stash server
+│   └── agy                   # YOLO-mode wrapper for Antigravity CLI
+├── terraform/                # Infrastructure Provisioning (Terraform)
+│   ├── main.tf               # Orchestrates cloud provider module selection
+│   ├── providers.tf          # Provider configs (Hetzner hcloud & DigitalOcean)
+│   ├── variables.tf          # Input variable definitions
+│   ├── outputs.tf            # Server IP & SSH helper outputs
+│   ├── terraform.tfvars.example
+│   └── modules/
+│       ├── hetzner/          # Hetzner Cloud (hcloud_server + firewall + SSH key)
+│       └── digitalocean/     # DigitalOcean (droplet + firewall + SSH key)
+├── ansible/                  # Server Configuration & Setup (Ansible)
+│   ├── inventory.ini         # Host inventory file
+│   ├── playbook.yml          # Main orchestration playbook
+│   └── roles/
+│       ├── system/           # Node 24 LTS, Go, mosh, tmux, nvim, gh, glab, curl, logrotate
+│       ├── docker/           # Docker Engine, Compose plugin, container logrotate rules
+│       ├── devtools/         # claude-code, codex, jules, wrangler, cloudflared, ralphex, revdiff, agy, uv
+│       ├── user_dotfiles/    # Optionally clones YOUR nvim / skills / yadm repos (off by default)
+│       ├── infra_stacks/     # Generates /opt/infra/.env, deploys Traefik + Portainer + stash
+│       └── qm_stack/         # Scaffolds + deploys the qm application stack (off unless qm_host is set)
+└── stacks/                   # Docker Compose Stacks
+    └── core-infra/           # Traefik v3 + Portainer CE + stash (see .env.example)
+```
+
+There is no `stacks/qm/`: qm is not a compose project. Its CLI creates containers itself with plain `docker run`, so it is driven from Ansible rather than from a compose file — see [the qm section](#-qm-application-stack).
+
+---
+
+## 🛠 Included Tooling & Utilities
+
+### 1. Dedicated `update-tools` Utility ([`bin/update-tools`](bin/update-tools))
+Automated maintenance script installed to `~/.local/bin/update-tools`. Keeps all developer CLI tools up to date:
+
+```bash
+# Update all installed tools (npm packages, Go binaries, cloudflared, apt packages,
+# and the qm stack)
+update-tools
+
+# Just the qm stack: re-resolve @yc-software/qm, `qm up`, re-attach to traefik_proxy
+update-tools qm
+
+# Check status and current installed versions
+update-tools status
+```
+
+### 2. Secret Management with `stash` (`umputun/stash`) & `kv` CLI ([`bin/kv`](bin/kv))
+Lightweight secret storage server (`umputun/stash`) running in the core Docker infra, **bound to `127.0.0.1:8080`** and not exposed through Traefik. Includes a CLI helper `kv` installed to `~/.local/bin/kv`.
+
+This allows autonomous AI agents operating on the devbox (Claude Code, AGY, Codex) to fetch keys dynamically for managing Portainer stacks and Cloudflare DNS records:
+
+```bash
+# Store agent secrets in stash
+kv set secrets/portainer_api_key "ptr_v1_..."
+kv set secrets/cloudflare_api_token "cf_..."
+kv set secrets/github_token "ghp_..."
+
+# Retrieve secrets
+kv get secrets/portainer_api_key
+kv get secrets/cloudflare_api_token
+
+# List all stored agent secrets
+kv ls secrets/
+
+# Example: Exporting credentials for agent scripts
+export PORTAINER_API_KEY=$(kv get secrets/portainer_api_key)
+export CLOUDFLARE_API_TOKEN=$(kv get secrets/cloudflare_api_token)
+```
+
+---
+
+## 🚦 Quickstart Deployment Guide
+
+### Phase 1: Provision Cloud Instance with Terraform
+
+1. Navigate to the terraform directory:
+   ```bash
+   cd terraform
+   cp terraform.tfvars.example terraform.tfvars
+   ```
+
+2. Edit `terraform.tfvars` with your cloud credentials:
+   ```hcl
+   provider_choice = "hetzner" # "hetzner" or "digitalocean"
+   hcloud_token    = "YOUR_HETZNER_API_TOKEN"
+   server_name     = "devbox-main"
+   location        = "nbg1"    # Hetzner: nbg1, fsn1, hel1; DO: fra1, nyc1
+   server_type     = "cx33"    # Hetzner: cx33 (4c/8G, nbg1 only); DO: s-2vcpu-4gb
+   ssh_public_key  = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
+
+   # Optional but recommended. Defaults to the whole internet.
+   # allowed_ssh_cidrs = ["1.2.3.4/32"]
+   ```
+   Both providers get an equivalent firewall (Hetzner `hcloud_firewall`, DigitalOcean `digitalocean_firewall`): SSH restricted to `allowed_ssh_cidrs`, plus 80/443 and the mosh UDP range 60000-61000 open to the world.
+
+   Hetzner retires server types per location and an unavailable type only fails at
+   `apply` time: `cpx21`/`fsn1` can no longer be ordered, and `cx33` exists in `nbg1`
+   only. Check before changing them:
+   ```bash
+   curl -H "Authorization: Bearer $HCLOUD_TOKEN" https://api.hetzner.cloud/v1/datacenters
+   ```
+
+3. Initialize and apply Terraform:
+   ```bash
+   terraform init
+   terraform apply
+   ```
+   *Take note of the outputted `server_ip`.*
+
+> ⚠️ **`terraform.tfstate` stores `hcloud_token` / `digitalocean_token` in plaintext**, alongside your SSH public key — `sensitive = true` hides them from CLI output, not from state. This repo's `.gitignore` covers `*.tfstate` and `*.tfvars`, so nothing leaks here, but quickstarts get copied into repos with different ignore rules. Keep state local, or use an encrypted remote backend.
+
+---
+
+### Phase 2: Configure Machine with Ansible
+
+1. Navigate to the ansible directory:
+   ```bash
+   cd ../ansible
+   ```
+
+2. Set your server IP in `inventory.ini`:
+   ```ini
+   [devbox]
+   devbox-host ansible_host=YOUR_SERVER_IP ansible_user=root
+   ```
+
+3. Execute the playbook. Four variables have no usable default and should always be set (drop `qm_host` to skip the qm stack entirely):
+   ```bash
+   ansible-playbook -i inventory.ini playbook.yml \
+     -e devbox_user=yourname \
+     -e acme_email=you@example.com \
+     -e portainer_host=port.yourdomain.com \
+     -e qm_host=qm.yourdomain.com
+   ```
+   | Variable | Default | Notes |
+   |---|---|---|
+   | `devbox_user` | `devbox` | Login user; created by the playbook and added to the `docker` group. |
+   | `acme_email` | `admin@example.com` | Let's Encrypt expiry notices. Use a real address. |
+   | `portainer_host` | `portainer.localhost` | Hostname Traefik routes Portainer on. Point DNS at the box first. |
+   | `acme_caserver` | production Let's Encrypt | Set to `https://acme-staging-v02.api.letsencrypt.org/directory` while iterating: production only issues 5 certificates per week for the same hostname, and rebuilding a box burns one each time. |
+   | `qm_host` | *(empty)* | Hostname Traefik routes the qm portal on, e.g. `qm.dev.example.com`. **Empty means the whole `qm_stack` role is skipped.** Point DNS at the box first. |
+   | `qm_org` | `devbox` | qm org slug. Becomes `orgId`, and prefixes every container, network and volume (`qm-devbox-portal`, ...). |
+
+   Everything else the qm stack takes is documented in [`ansible/roles/qm_stack/defaults/main.yml`](ansible/roles/qm_stack/defaults/main.yml) — see [the qm section](#-qm-application-stack) for the ones that matter.
+
+4. **Optional — your own dotfiles.** All three repo clones are off by default and their tasks skip when unset. Point them at *your* repos; the `korjavin/*` values below are only examples, and running a third party's dotfiles as your shell config is exactly the supply-chain problem this repo tries to avoid:
+   ```bash
+   ansible-playbook -i inventory.ini playbook.yml \
+     -e devbox_user=yourname -e acme_email=you@example.com \
+     -e portainer_host=port.yourdomain.com \
+     -e nvim_repo=https://github.com/korjavin/nvim-dotfiles.git \
+     -e claude_skills_repo=https://github.com/korjavin/claude-common-skills.git \
+     -e dotfiles_repo=https://github.com/korjavin/dotfiles.git
+   ```
+
+5. **On the first run only**, the playbook prints the generated Portainer basic-auth password. It is not recoverable afterwards — only the bcrypt hash is kept. Save it.
+
+6. **Immediately after the first deploy, open Portainer and set the admin password.** Portainer's initial-admin setup is a race: whoever reaches it first owns a read-write `docker.sock`, i.e. root on the host.
+
+7. The qm portal is then at `https://$qm_host`. Sign-in will not work until you supply a real email sender — see [the qm section](#-qm-application-stack).
+
+> **Upgrading a box provisioned before the per-user toolchain landed:** the old root-installed copies in `/usr/bin` (`bd`, `beads`, `ralphex`, `revdiff`, and the apt `cloudflared`) are left alone — the playbook does not delete files it no longer owns. `/etc/profile.d/devbox-path.sh` prepends `~/.local/bin`, so login shells pick up the new copies and the old ones are shadowed. Remove them by hand if you want them gone. Note that `profile.d` applies to **login** shells only: a non-interactive `ssh host 'bd ...'` will not have `~/.local/bin` on PATH.
+
+---
+
+## 🐳 Core Docker Infrastructure Stack
+
+The infrastructure decouples reverse proxy and container management away from any legacy application folders into `/opt/infra`:
+
+* **Traefik v3** handles incoming HTTP (80) / HTTPS (443) traffic, issuing automatic Let's Encrypt SSL certificates.
+* **Portainer CE** provides a web UI at `$PORTAINER_HOST` for managing Docker stacks and webhooks, behind Traefik basic auth.
+* **docker-socket-proxy** holds the read-only docker socket and exposes only the container-list endpoint to Traefik. Not published, not routed, unreachable from outside the compose project.
+* **stash** is bound to `127.0.0.1:8080` only and is *not* routed through Traefik. `bin/kv` reaches it over loopback from the host.
+* **`traefik_proxy` Network**: External bridge network used by all application stacks to route domains through Traefik automatically.
+* **Traefik file provider**: Traefik also watches `/dynamic` (bind-mounted from `$TRAEFIK_DYNAMIC_DIR`, default `/opt/infra/traefik-dynamic`). Label-based discovery only works for containers this repo creates; the qm containers are created by the qm CLI and carry no labels, so `roles/qm_stack` drops a router/service pair in there instead. Drop your own `*.yml` beside it for anything else in the same position.
+
+### `/opt/infra/.env`
+
+Ansible generates this file at mode `0600` (see [`ansible/roles/infra_stacks/templates/env.j2`](ansible/roles/infra_stacks/templates/env.j2)) and regenerates it on every run, preserving the two generated secrets. You only need the details below if you are writing it by hand — see [`stacks/core-infra/.env.example`](stacks/core-infra/.env.example).
+
+The stack **refuses to start** without `ACME_EMAIL`, `PORTAINER_HOST`, `PORTAINER_BASIC_AUTH` and `STASH_SECRETS_KEY`.
+
+```env
+ACME_EMAIL=you@example.com
+TRAEFIK_DYNAMIC_DIR=/opt/infra/traefik-dynamic
+PORTAINER_HOST=port.yourdomain.com
+# htpasswd -nbB admin 'your-password'  ->  then double EVERY "$":
+#   admin:$2y$05$...  becomes  admin:$$2y$$05$$...
+PORTAINER_BASIC_AUTH=
+# openssl rand -hex 32
+STASH_SECRETS_KEY=
+```
+
+A single un-doubled `$` in `PORTAINER_BASIC_AUTH` lets compose interpolate the bcrypt hash into garbage and basic auth silently stops matching.
+
+> 💾 **Back up `/opt/infra/.env`.** It holds the only copy of `STASH_SECRETS_KEY`; lose it and every secret in stash is unrecoverable.
+
+---
+
+## 🤖 qm Application Stack
+
+[qm](https://github.com/yc-software/qm) is a TypeScript multi-service agent harness. It has a first-class `docker` hosting target, so the role does not hand-roll a compose file — it drives qm's own CLI (`@yc-software/qm` on npm) and lets it create the containers.
+
+**The role only runs if you set `qm_host`.** Everything below lives in [`ansible/roles/qm_stack/`](ansible/roles/qm_stack/).
+
+### What the role does
+
+1. **`qm init .`** in `~/qm-deploy` (as `devbox_user`, via `npm exec --package=@yc-software/qm@$qm_version`). Non-interactive, needs no network, and guarded by `creates:` because a second `qm init` exits 1. We keep it for `sandbox/` (the deployment layer `qm up` uploads to core), `package.json` and the `.codex/` deploy skill.
+2. **Templates `qm.config.jsonc` over it** — the CLI's own docker scaffold is not usable as-is (see the landmines below).
+3. **Templates `.env` at mode `0600`**, generating every required secret and *reading the previous values back out of the file first*, exactly like [`roles/infra_stacks`](ansible/roles/infra_stacks/templates/env.j2) does for `STASH_SECRETS_KEY`. **A re-run never rotates a secret**, and a real API key you paste in by hand survives.
+4. **`qm up`** — pulls the digest-pinned images from the package's `manifest.json` and reconciles the stack. Re-run safe (it force-recreates everything; Postgres and its password are preserved).
+5. **`docker network connect traefik_proxy qm-<org>-portal`**, then templates the Traefik file-provider route.
+
+### Ports
+
+`qm up` publishes host ports at `basePort + offset`. **`basePort` is `18080`, not qm's default `8080`** — [`stacks/core-infra`](stacks/core-infra/docker-compose.yml) already binds `127.0.0.1:8080` for stash and qm's `core` would collide with it.
+
+| Service | Container | Host port | Routed by Traefik? |
+|---|---|---|---|
+| core | `qm-<org>-core` | 18080 | no |
+| portal | `qm-<org>-portal` | 18081 | **yes — `https://$qm_host`** |
+| web-ui | `qm-<org>-web-ui` | 18082 | no (the portal proxies it) |
+| auth | `qm-<org>-auth` | *(none)* | no (the portal proxies it at `/idp/*`) |
+| postgres | `qm-<org>-pg` | *(none)* | no |
+
+The **portal is the only public front door**; it reverse-proxies web-ui and the auth broker. The host ports above are bound to `0.0.0.0` by the qm CLI with no option to change that — see the [threat model](#-threat-model--who-this-is-for).
+
+### Routing: why a file provider
+
+qm's containers are created by `docker run` with no Traefik labels, so the docker provider will never see them. Traefik therefore also runs a **file provider** watching `/dynamic`, and the role writes `qm.yml` there routing ``Host(`$qm_host`)`` → `http://qm-<org>-portal:8080` with the same `$TRAEFIK_CERTRESOLVER` the label-based routers use. The container name only resolves because of the `docker network connect` in step 5 — and because `qm up` recreates containers, that connect runs on **every** playbook run (and in `update-tools qm`).
+
+### Auth & email — read this before you expect sign-in to work
+
+qm's `portal` needs an identity provider. Two options, and neither is free:
+
+* **with `auth`** (what this role does): qm's built-in email one-time-link broker. It needs a working email sender — `RESEND_API_KEY`, or `SMTP_HOST`/`SMTP_USERNAME`/`SMTP_PASSWORD` with `qm_email_transport: smtp`.
+* **without `auth`**: an external OIDC provider, which means supplying `OIDC_CLIENT_ID`/`OIDC_CLIENT_SECRET` and an allow-list yourself.
+
+`qm up` **refuses to start** with an empty `RESEND_API_KEY`, so if you do not pass `qm_resend_api_key` the role generates a random placeholder, prints a warning, and the stack boots anyway — the portal answers and TLS works, but **no sign-in email is ever delivered**. Same deal for `qm_anthropic_api_key`. Pass the real values and re-run to fix both:
+
+```bash
+ansible-playbook -i inventory.ini playbook.yml \
+  -e qm_host=qm.yourdomain.com \
+  -e qm_anthropic_api_key=sk-ant-... \
+  -e qm_resend_api_key=re_... \
+  -e qm_auth_allowed_email_domain=yourdomain.com
+```
+
+Who may sign in is not optional — the broker refuses to start without an allow-list, since otherwise anybody with an inbox could sign in. Set `qm_auth_allowed_email_domain`, or leave it and let `qm_auth_allowed_emails` default to your `acme_email`.
+
+### Landmines the role works around
+
+* **A freshly scaffolded qm directory cannot `qm up`.** The docker target *requires* `sandbox.app`, and `qm up` then throws unless `sandbox.image` is pinned by digest. The supported fix is `qm sandbox publish`, which needs `docker buildx` plus a push-authorised registry (or `flyctl`). The role instead pins `qm_sandbox_image` to the `sandbox-base` digest the published package already ships. That satisfies the check and boots core; **agents cannot actually spawn sandboxes with it** — run `qm sandbox publish` and re-run the playbook to get that.
+* **`qm doctor` is not run.** On the docker target it insists on `flyctl` with a logged-in Fly account, and additionally makes live calls to Anthropic, Resend and Fly. `qm up` does not run it either, and does its own required-secret checks.
+* **The CLI's docker scaffold ships `services: ["core", "web-ui"]`** — no portal, so nothing to route. The role sets `core, web-ui, portal, auth`. `admin` is deliberately left out.
+* **Only names qm recognises as secrets may appear in `.env`.** Anything else is silently dropped and never reaches a container; non-secret settings go in `env.<service>` in `qm.config.jsonc`.
+* **`AUTH_SIGNING_JWK` is required but `qm init` does not generate it** (it only mints the `openssl rand -hex 32` kind). The role mints the P-256 JWK itself with the CLI's own command.
+* **Node 24.** `@yc-software/qm` declares `engines.node: ">=24.0.0"` and hard-fails below it, which is why `node_major` is 24 and not 22.
+
+### Updating qm
+
+The image digests are pinned *inside* the npm package, so there is no image tag to bump — re-resolving the package and re-running `qm up` **is** the update:
+
+```bash
+update-tools qm          # re-resolves @yc-software/qm, `qm up`, re-attaches to traefik_proxy
+```
+
+or just re-run the playbook. Pin a version with `qm_version` (Ansible) / `QM_VERSION` (update-tools) to freeze a deployment.
+
+> 💾 **Back up `~/qm-deploy/.env`.** It holds the only copy of `AUTH_SIGNING_JWK` and the signing secrets. The Postgres password is kept separately in `~/.config/qm/deployments/<org>/state.json` — **also durable state**: if the `qm-<org>-pgdata` volume survives but that file does not, `qm up` hard-fails rather than guessing.
+
+---
+
+## 📄 License
+[MIT](LICENSE) © 2026 Ivan Korzhavin. Provided as-is — see the [threat model](#-threat-model--who-this-is-for) before running it.
