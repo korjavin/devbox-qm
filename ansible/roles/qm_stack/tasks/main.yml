@@ -24,6 +24,26 @@
   environment:
     HOME: "{{ devbox_user_home }}"
 
+# From here on the CLI is run out of the deployment dir rather than with
+# `npm exec --package=...`: the docker backend needs the one-string patch below
+# and an npx cache directory is not a thing we can reliably reach into.
+- name: Install the qm CLI into the deployment directory
+  command:
+    cmd: npm install --no-audit --no-fund --save-exact @yc-software/qm@{{ qm_version }}
+    chdir: "{{ qm_deploy_dir }}"
+  become_user: "{{ devbox_user }}"
+  environment:
+    HOME: "{{ devbox_user_home }}"
+  changed_when: true
+
+# See qm_auth_alias in defaults for why this is unavoidable.
+- name: Point the docker backend's auth broker at a private-network hostname
+  replace:
+    path: "{{ qm_deploy_dir }}/node_modules/@yc-software/qm/dist/src/backends/docker.js"
+    regexp: '"http://auth:8080"'
+    replace: '"http://{{ qm_auth_alias }}:8080"'
+  when: "'auth' in qm_services"
+
 - name: Check whether a qm .env already exists
   stat:
     path: "{{ qm_deploy_dir }}/.env"
@@ -122,7 +142,7 @@
 # does not run doctor either, and does its own required-secret checks.
 - name: Deploy the qm stack (qm up)
   command:
-    cmd: npm exec --yes --package=@yc-software/qm@{{ qm_version }} -- qm up
+    cmd: ./node_modules/.bin/qm up
     chdir: "{{ qm_deploy_dir }}"
   become_user: "{{ devbox_user }}"
   environment:
