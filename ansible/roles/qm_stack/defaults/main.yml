@@ -189,8 +189,8 @@ qm_public_api_url: "http://127.0.0.1:{{ qm_base_port }}"
 # supported fix is `qm sandbox publish`, which needs docker buildx and a
 # push-authorised registry (or flyctl) -- too much for a provisioning run. We
 # pin the sandbox-base image the published package already ships instead: it
-# satisfies the digest check and boots core. Agents cannot actually spawn
-# sandboxes with it; run `qm sandbox publish` and re-run to get that.
+# satisfies the digest check and boots core. It is NOT the image sandboxes run
+# from -- see qm_local_sandbox_image below.
 #
 # Separately, core hard-fails at startup ("SANDBOX_BACKEND must be set
 # explicitly in production") if this is unset -- it has no default outside dev.
@@ -200,6 +200,29 @@ qm_public_api_url: "http://127.0.0.1:{{ qm_base_port }}"
 qm_sandbox_backend: "local"
 qm_sandbox_app: "{{ qm_org }}-sandboxes"
 qm_sandbox_image: "ghcr.io/yc-software/qm/sandbox-base@sha256:52cb44a6e9d166da20638c8ce55e3f423384f5557eba49915684cb8ed16e5873"
+
+# --- Local sandbox backend ----------------------------------------------
+# SANDBOX_BACKEND=local runs sandboxes as sibling containers on this host, which
+# needs three things core's image does not ship (see tasks/main.yml):
+#
+#   * a docker client and the host socket inside core -- added to core's
+#     `docker run` by the docker.js patch, with --group-add computed from the
+#     socket's gid at deploy time (it differs per host, never hardcode it). The
+#     client is the official static build: fully self-contained, so it runs in
+#     core's node image whatever its libc.
+#   * an image with the exec daemon core drives sandboxes through. The pinned
+#     sandbox-base above does NOT have one (its CMD is a sleep loop); upstream's
+#     local/Dockerfile is base + aws/microvm-agent/agent.mjs, and the npm
+#     package ships that agent verbatim as an aws template. The role rebuilds
+#     that one layer on the host and tags it qm_local_sandbox_image, which is
+#     handed to core as LOCAL_SANDBOX_IMAGE.
+#   * a route from core to the sandboxes' agent port. Upstream publishes it on
+#     the host's loopback and dials 127.0.0.1, which is core's own namespace
+#     once core is itself a container -- patched in the local-sandbox.ts overlay
+#     to the docker0 gateway (a host address every bridge network can reach,
+#     and not one the box's public interface answers on).
+qm_docker_cli_version: "28.3.3"
+qm_local_sandbox_image: "qm-sandbox-local:latest"
 
 # Secrets the role mints with `openssl rand -hex 32`-equivalent randomness and
 # then preserves verbatim on every re-run. Rotating any of them invalidates

@@ -54,11 +54,49 @@
     replace: '"http://{{ qm_auth_alias }}:8080"'
   when: "'auth' in qm_services"
 
-- name: Mount the overlay into core (docker backend patch, no-op without overlay)
+# Core drives SANDBOX_BACKEND=local by shelling out to `docker`, and its image
+# has no client at all. The official static build is self-contained, so the one
+# binary is enough and works in core's node image regardless of libc.
+- name: Ensure the static docker client directory exists
+  file:
+    path: /opt/infra/docker-cli
+    state: directory
+    mode: '0755'
+
+- name: Install the static docker client core runs
+  unarchive:
+    src: "https://download.docker.com/linux/static/stable/x86_64/docker-{{ qm_docker_cli_version }}.tgz"
+    dest: /opt/infra/docker-cli
+    remote_src: true
+    # The tarball is a full docker/ directory (dockerd, containerd, ...); core
+    # only ever needs the client, and it arrives 0755 root from the archive.
+    include:
+      - docker/docker
+    extra_opts:
+      - --strip-components=1
+    creates: /opt/infra/docker-cli/docker
+
+# The socket is root:docker 0660 and that gid differs per host, so core's
+# --group-add below is computed, never hardcoded. Missing socket => this task's
+# stat has no .gid and the patch below fails loudly instead of shipping a core
+# that cannot talk to docker.
+- name: Read the gid of the host docker socket
+  stat:
+    path: /var/run/docker.sock
+    # Distros that ship the socket as a symlink would otherwise report the
+    # link's gid (root), and core would get --group-add 0 instead of access.
+    follow: true
+  register: _qm_docker_sock
+
+# One patch, three additions, so they cannot land in a half-applied order: the
+# two overlay mounts (each a no-op until the overlay file exists) and the docker
+# access the local sandbox backend needs. All of them are core-only -- the
+# enclosing `if (service === "core")` block is what the anchor sits in.
+- name: Patch core's run args (overlay mounts + sandbox docker access)
   replace:
     path: "{{ qm_deploy_dir }}/node_modules/@yc-software/qm/dist/src/backends/docker.js"
     regexp: '(        args\.push\("-v", `\$\{ctx\.prefix\}-coredata:/data`\);)\n(?!        if \(existsSync\("/opt/infra/qm-overrides)'
-    replace: '\1\n        if (existsSync("/opt/infra/qm-overrides/claude-harness.ts")) args.push("-v", "/opt/infra/qm-overrides/claude-harness.ts:/app/src/harness/claude-harness.ts:ro"); // devbox-qm: subscription-mode overlay\n'
+    replace: '\1\n        if (existsSync("/opt/infra/qm-overrides/claude-harness.ts")) args.push("-v", "/opt/infra/qm-overrides/claude-harness.ts:/app/src/harness/claude-harness.ts:ro"); // devbox-qm: subscription-mode overlay\n        if (existsSync("/opt/infra/qm-overrides/local-sandbox.ts")) args.push("-v", "/opt/infra/qm-overrides/local-sandbox.ts:/app/src/sandbox/local-sandbox.ts:ro"); // devbox-qm: local-sandbox overlay\n        args.push("-v", "/var/run/docker.sock:/var/run/docker.sock", "-v", "/opt/infra/docker-cli/docker:/usr/local/bin/docker:ro", "--group-add", "{{ _qm_docker_sock.stat.gid }}", "--add-host=host.docker.internal:host-gateway"); // devbox-qm: sandbox docker access\n'
 
 - name: Check whether a qm .env already exists
   stat:
@@ -207,29 +245,117 @@
         skip: "{{ qm_resend_api_key | length > 0 or qm_email_transport != 'resend' }}" }
   when: not (item.skip | bool) and item.name in _qm_minted_names
 
+# Core runs its TypeScript straight out of /app/src (node 24 type-stripping), so
+# a patched copy bind-mounted over one file is enough to change its behaviour.
+# Both overlays below are therefore cut from the image core actually boots, not
+# from the npm tarball -- that one ships the CLI, not core's sources.
+- name: Read the pinned core image ref
+  command: node -p "require('{{ qm_deploy_dir }}/node_modules/@yc-software/qm/manifest.json').services.core"
+  register: _qm_core_image
+  changed_when: false
+
+- name: Ensure the overlay directory exists
+  file:
+    path: /opt/infra/qm-overrides
+    state: directory
+    # Owned by the deploy user so `update-tools qm` can refresh the overlays
+    # without root; the box's docker group is root-equivalent anyway.
+    owner: "{{ devbox_user }}"
+    group: "{{ devbox_user }}"
+    mode: '0755'
+
+# Unconditional, unlike the claude-harness overlay below: sandboxes are what
+# every harness needs a filesystem through, whichever credential is in play.
+- name: Sandbox backend -- build the local-sandbox overlay and its image
+  block:
+    - name: Read the docker0 gateway address
+      # The address host.docker.internal:host-gateway resolves to by default,
+      # and the one host address reachable from every bridge network -- so it
+      # is where sandbox agent ports get published and where core dials them.
+      # Binding it (rather than 0.0.0.0) keeps an unauthenticated exec daemon
+      # off the box's public interface.
+      command: >-
+        docker network inspect bridge
+        -f {% raw %}'{{ (index .IPAM.Config 0).Gateway }}'{% endraw %}
+      register: _qm_docker_gw
+      changed_when: false
+
+    - name: Extract local-sandbox.ts from the pinned core image
+      shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          docker rm -f qm-overlay-tmp >/dev/null 2>&1 || true
+          docker create --name qm-overlay-tmp {{ _qm_core_image.stdout | quote }} >/dev/null
+          docker cp qm-overlay-tmp:/app/src/sandbox/local-sandbox.ts /opt/infra/qm-overrides/local-sandbox.ts
+          docker rm qm-overlay-tmp >/dev/null
+      changed_when: true
+
+    - name: Publish the sandbox agent port where core can reach it
+      replace:
+        path: /opt/infra/qm-overrides/local-sandbox.ts
+        regexp: '`127\.0\.0\.1:0:\$\{AGENT_PORT\}`'
+        replace: '`{{ _qm_docker_gw.stdout | trim }}:0:${AGENT_PORT}`'
+
+    # Same address on both ends by construction, so this needs no name
+    # resolution inside core to be correct.
+    - name: Dial sandboxes there instead of core's own loopback
+      replace:
+        path: /opt/infra/qm-overrides/local-sandbox.ts
+        regexp: '`http://127\.0\.0\.1:\$\{port\}\$\{path\}`'
+        replace: '`http://{{ _qm_docker_gw.stdout | trim }}:${port}${path}`'
+
+    # Upstream's local/Dockerfile in three lines: the digest-pinned base plus
+    # the exec daemon core talks HTTP to, which the base image does not carry
+    # (its CMD is a sleep loop, so sandboxes would start and never answer
+    # /health). `docker build` pulls the pinned base if the host lacks it.
+    - name: Build the local sandbox image
+      shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          ctx=$(mktemp -d)
+          trap 'rm -rf "$ctx"' EXIT
+          cp {{ qm_deploy_dir }}/node_modules/@yc-software/qm/templates/aws/microvm-agent/agent.mjs "$ctx/agent.mjs"
+          cat >"$ctx/Dockerfile" <<EOF
+          FROM {{ qm_sandbox_image }}
+          COPY agent.mjs /opt/microvm-agent/agent.mjs
+          ENV HOME=/root
+          WORKDIR /root
+          EXPOSE 8080
+          CMD ["node", "/opt/microvm-agent/agent.mjs"]
+          EOF
+          docker build -t {{ qm_local_sandbox_image | quote }} "$ctx"
+      changed_when: true
+
+    # Every anchor above is coupled to the pinned upstream version and fails
+    # SILENTLY on drift -- the symptom would be an agent that says it cannot
+    # reach a machine, long after the deploy reported success.
+    - name: Assert the sandbox overlay, the run args and the image are all in place
+      shell:
+        executable: /bin/bash
+        cmd: |
+          set -euo pipefail
+          ! grep -qF 'http://127.0.0.1:${port}' /opt/infra/qm-overrides/local-sandbox.ts
+          grep -qF 'http://{{ _qm_docker_gw.stdout | trim }}:${port}${path}' /opt/infra/qm-overrides/local-sandbox.ts
+          grep -qF '{{ _qm_docker_gw.stdout | trim }}:0:${AGENT_PORT}' /opt/infra/qm-overrides/local-sandbox.ts
+          grep -qF 'devbox-qm: local-sandbox overlay' {{ qm_deploy_dir }}/node_modules/@yc-software/qm/dist/src/backends/docker.js
+          grep -qF 'devbox-qm: sandbox docker access' {{ qm_deploy_dir }}/node_modules/@yc-software/qm/dist/src/backends/docker.js
+          test -x /opt/infra/docker-cli/docker
+          docker image inspect {{ qm_local_sandbox_image | quote }} >/dev/null
+      changed_when: false
+
 # The claude CLI prefers ANTHROPIC_API_KEY over CLAUDE_CODE_OAUTH_TOKEN, and
-# core passes both through to every claude child it spawns -- so the
-# placeholder key qm hard-requires (core refuses to BOOT without it, which is
-# why it cannot simply be dropped from core's env) shadows a real subscription
-# token and 401s every claude-harness turn. Fix: overlay core's
-# src/harness/claude-harness.ts (core runs its TS directly) with a copy whose
-# child-env passthrough list omits ANTHROPIC_API_KEY, bind-mounted over the
-# image file. The docker.js patch below only adds the mount when the overlay
-# file exists, so all of this is skipped for deployments without a token.
+# core passes both through to every claude child it spawns -- so the placeholder
+# key qm hard-requires (core refuses to BOOT without it, which is why it cannot
+# simply be dropped from core's env) shadows a real subscription token and 401s
+# every claude-harness turn. Fix: overlay claude-harness.ts with a copy whose
+# child-env passthrough list omits ANTHROPIC_API_KEY. The docker.js patch above
+# only adds the mount when the overlay file exists, so all of this is skipped
+# for deployments without a token.
 - name: Subscription mode -- build the claude-harness overlay
   when: (_qm_optional.CLAUDE_CODE_OAUTH_TOKEN | default('') | length) > 0
   block:
-    - name: Read the pinned core image ref
-      command: node -p "require('{{ qm_deploy_dir }}/node_modules/@yc-software/qm/manifest.json').services.core"
-      register: _qm_core_image
-      changed_when: false
-
-    - name: Ensure the overlay directory exists
-      file:
-        path: /opt/infra/qm-overrides
-        state: directory
-        mode: '0755'
-
     - name: Extract claude-harness.ts from the pinned core image
       shell:
         executable: /bin/bash
@@ -296,6 +422,16 @@
   environment:
     HOME: "{{ devbox_user_home }}"
   changed_when: true
+
+# Proves the whole sandbox chain from inside the container that uses it: the
+# mounted client binary runs, the socket is readable with the group core was
+# given, and the image sandboxes boot from is on the host. Anything short of
+# this surfaces as an agent claiming its machine is unreachable, mid-chat.
+- name: Smoke-test sandbox docker access from inside core
+  command: >-
+    docker exec qm-{{ qm_org }}-core
+    docker run --rm --label qm.sandbox=1 {{ qm_local_sandbox_image }} node --version
+  changed_when: false
 
 # `qm up` reconciles the services it is given and ignores the rest, so the
 # broker container survives a switch to oidc mode -- inert (the portal no longer

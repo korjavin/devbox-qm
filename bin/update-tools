@@ -33,6 +33,7 @@ QM_DEPLOY_DIR="${QM_DEPLOY_DIR:-$HOME/qm-deploy}"
 QM_AUTH_ALIAS="${QM_AUTH_ALIAS:-auth.internal}"
 QM_VERSION="${QM_VERSION:-latest}"
 QM_ORG="${QM_ORG:-devbox}"
+QM_LOCAL_SANDBOX_IMAGE="${QM_LOCAL_SANDBOX_IMAGE:-qm-sandbox-local:latest}"
 
 # Colors for terminal output
 BOLD="\033[1m"
@@ -88,6 +89,25 @@ update_uv() {
     fi
 }
 
+# Upstream's local/Dockerfile in three lines: the digest-pinned sandbox base
+# plus the exec daemon core drives sandboxes through, which the base image does
+# not carry (its CMD is a sleep loop, so a sandbox starts and never answers).
+# The base pin is read back out of the deployed qm.config.jsonc rather than
+# copied here, and the agent ships inside the npm package that was just
+# installed - so neither can drift away from what the playbook set.
+qm_build_local_sandbox() {
+    ctx=$(mktemp -d) || return 1
+    base=$(python3 -c 'import re,sys;print(re.search(r"\"image\"\s*:\s*\"([^\"]+)\"",open(sys.argv[1]).read()).group(1))' \
+             "${QM_DEPLOY_DIR}/qm.config.jsonc") \
+        && cp "${QM_DEPLOY_DIR}/node_modules/@yc-software/qm/templates/aws/microvm-agent/agent.mjs" "${ctx}/agent.mjs" \
+        && printf 'FROM %s\nCOPY agent.mjs /opt/microvm-agent/agent.mjs\nENV HOME=/root\nWORKDIR /root\nEXPOSE 8080\nCMD ["node", "/opt/microvm-agent/agent.mjs"]\n' \
+             "$base" > "${ctx}/Dockerfile" \
+        && docker build -t "$QM_LOCAL_SANDBOX_IMAGE" "$ctx"
+    rc=$?
+    rm -rf "$ctx"
+    return $rc
+}
+
 # qm ships its pinned image digests inside the npm package, so "update qm" is
 # just "resolve the package again and re-run `qm up`" -- there is no separate
 # image tag to bump. `qm up` recreates every container, so this is a restart too.
@@ -97,22 +117,39 @@ update_qm() {
         log_warn "No qm deployment at ${QM_DEPLOY_DIR}; skipping (set QM_DEPLOY_DIR)."
         return 0
     fi
+    # Core runs sandboxes by shelling out to `docker`, using the client and the
+    # overlay directory the playbook drops under /opt/infra. Both need root to
+    # create, so this only reports; the overlay refresh below skips itself.
+    if [ ! -x /opt/infra/docker-cli/docker ] || [ ! -d /opt/infra/qm-overrides ]; then
+        log_warn "/opt/infra/docker-cli or /opt/infra/qm-overrides is missing - agent sandboxes will not work."
+        log_warn "Creating them needs root; re-run the playbook (roles/qm_stack)."
+    fi
     log_info "Re-deploying qm from @yc-software/qm@${QM_VERSION} in ${QM_DEPLOY_DIR}..."
     # Reinstalling drops the auth-broker patch roles/qm_stack applies to the
     # docker backend (see qm_auth_alias), so re-apply it before `qm up` or the
-    # portal refuses to start. Re-run the playbook if this ever stops matching.
+    # portal refuses to start. Same for the run-args patch (overlay mounts plus
+    # the socket, client and socket-gid core's local sandbox backend needs) and
+    # for both overlays, which are cut from the pinned core image. Re-run the
+    # playbook if any of this ever stops matching.
     if ! (cd "$QM_DEPLOY_DIR" \
             && npm install --no-audit --no-fund --save-exact "@yc-software/qm@${QM_VERSION}" \
             && sed -i "s|\"http://auth:8080\"|\"http://${QM_AUTH_ALIAS}:8080\"|" \
                  node_modules/@yc-software/qm/dist/src/backends/docker.js \
-            && python3 -c 'import pathlib;p=pathlib.Path("node_modules/@yc-software/qm/dist/src/backends/docker.js");s=p.read_text();a="        args.push(\"-v\", `${ctx.prefix}-coredata:/data`);";g="qm-overrides/claude-harness.ts"; r=a+"\n        if (existsSync(\"/opt/infra/qm-overrides/claude-harness.ts\")) args.push(\"-v\", \"/opt/infra/qm-overrides/claude-harness.ts:/app/src/harness/claude-harness.ts:ro\"); // devbox-qm: subscription-mode overlay";_=(a in s and g not in s) and p.write_text(s.replace(a,r,1))' \
-            && { [ ! -f /opt/infra/qm-overrides/claude-harness.ts ] || { \
-                 IMG=$(node -p "require('./node_modules/@yc-software/qm/manifest.json').services.core") \
+            && python3 -c 'import os,pathlib;p=pathlib.Path("node_modules/@yc-software/qm/dist/src/backends/docker.js");s=p.read_text();a="        args.push(\"-v\", `${ctx.prefix}-coredata:/data`);";g="qm-overrides/claude-harness.ts"; r=a+"\n        if (existsSync(\"/opt/infra/qm-overrides/claude-harness.ts\")) args.push(\"-v\", \"/opt/infra/qm-overrides/claude-harness.ts:/app/src/harness/claude-harness.ts:ro\"); // devbox-qm: subscription-mode overlay\n        if (existsSync(\"/opt/infra/qm-overrides/local-sandbox.ts\")) args.push(\"-v\", \"/opt/infra/qm-overrides/local-sandbox.ts:/app/src/sandbox/local-sandbox.ts:ro\"); // devbox-qm: local-sandbox overlay\n        args.push(\"-v\", \"/var/run/docker.sock:/var/run/docker.sock\", \"-v\", \"/opt/infra/docker-cli/docker:/usr/local/bin/docker:ro\", \"--group-add\", \""+str(os.stat("/var/run/docker.sock").st_gid)+"\", \"--add-host=host.docker.internal:host-gateway\"); // devbox-qm: sandbox docker access";_=(a in s and g not in s) and p.write_text(s.replace(a,r,1))' \
+            && { [ ! -d /opt/infra/qm-overrides ] || { \
+                 GW=$(docker network inspect bridge -f '{{ (index .IPAM.Config 0).Gateway }}') \
+                 && IMG=$(node -p "require('./node_modules/@yc-software/qm/manifest.json').services.core") \
                  && { docker rm -f qm-overlay-tmp >/dev/null 2>&1 || true; } \
                  && docker create --name qm-overlay-tmp "$IMG" >/dev/null \
-                 && docker cp qm-overlay-tmp:/app/src/harness/claude-harness.ts /opt/infra/qm-overrides/claude-harness.ts \
+                 && rm -f /opt/infra/qm-overrides/local-sandbox.ts \
+                 && docker cp qm-overlay-tmp:/app/src/sandbox/local-sandbox.ts /opt/infra/qm-overrides/local-sandbox.ts \
+                 && { [ ! -f /opt/infra/qm-overrides/claude-harness.ts ] || { \
+                      rm -f /opt/infra/qm-overrides/claude-harness.ts \
+                      && docker cp qm-overlay-tmp:/app/src/harness/claude-harness.ts /opt/infra/qm-overrides/claude-harness.ts \
+                      && sed -i "/^\s*\"ANTHROPIC_API_KEY\",\s*$/d" /opt/infra/qm-overrides/claude-harness.ts; }; } \
                  && docker rm qm-overlay-tmp >/dev/null \
-                 && sed -i "/^\s*\"ANTHROPIC_API_KEY\",\s*$/d" /opt/infra/qm-overrides/claude-harness.ts; }; } \
+                 && python3 -c 'import pathlib,sys;gw=sys.argv[1];p=pathlib.Path("/opt/infra/qm-overrides/local-sandbox.ts");t=p.read_text().replace("`127.0.0.1:0:${AGENT_PORT}`","`"+gw+":0:${AGENT_PORT}`").replace("`http://127.0.0.1:${port}${path}`","`http://"+gw+":${port}${path}`");sys.exit("local-sandbox.ts patch anchors drifted - re-run the playbook") if "127.0.0.1" in t else p.write_text(t)' "$GW" \
+                 && qm_build_local_sandbox; }; } \
             && ./node_modules/.bin/qm up); then
         log_error "qm up failed."
         return 1
@@ -289,7 +326,8 @@ show_help() {
     echo "  CLOUDFLARED_VERSION, CLOUDFLARED_SHA256          release tag + binary checksum"
     echo "  NPM_PACKAGES                                     space-separated pkg@version list"
     echo "  LOCAL_BIN, NPM_CONFIG_PREFIX                     install locations
-  QM_DEPLOY_DIR, QM_VERSION, QM_ORG                qm deployment dir, npm version, org slug"
+  QM_DEPLOY_DIR, QM_VERSION, QM_ORG                qm deployment dir, npm version, org slug
+  QM_LOCAL_SANDBOX_IMAGE                           tag the agent sandbox image is built as"
 }
 
 main() {
