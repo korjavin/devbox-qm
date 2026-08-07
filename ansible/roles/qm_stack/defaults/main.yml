@@ -52,6 +52,15 @@ qm_smtp_host: ""
 qm_smtp_username: ""
 qm_smtp_password: ""
 
+# LANDMINE: qm's docker backend wires the portal at http://auth:8080, but the
+# portal image refuses to boot unless AUTH_BROKER_UPSTREAM addresses a
+# "private-network host" -- and that check is purely lexical (localhost,
+# *.localhost, *.local, *.internal, *.flycast, or an RFC1918/loopback literal).
+# A bare "auth" fails all of them, so `qm up` dies with "portal exited before
+# becoming ready". The role overrides the four portal OIDC vars to this name and
+# gives the auth container a matching docker network alias so it still resolves.
+qm_auth_alias: "auth.internal"
+
 # Sender for the sign-in links. Must parse as an address or "Name <a@b.c>".
 qm_auth_email_from: "no-reply@{{ qm_host }}"
 

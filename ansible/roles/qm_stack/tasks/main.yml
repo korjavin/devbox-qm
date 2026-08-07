@@ -138,6 +138,19 @@
   changed_when: _qm_net_connect.rc == 0
   failed_when: _qm_net_connect.rc != 0 and 'already exists in network' not in _qm_net_connect.stderr
 
+# The portal is configured to reach the broker at qm_auth_alias (see defaults);
+# nothing resolves that name inside qm's own network, so the alias is hung off
+# traefik_proxy, which both containers are on. Same re-run story as above: `qm
+# up` recreates the auth container and drops the attachment.
+- name: Attach the qm auth broker to traefik_proxy under its private-network alias
+  command: >-
+    docker network connect --alias {{ qm_auth_alias }}
+    traefik_proxy qm-{{ qm_org }}-auth
+  register: _qm_auth_net_connect
+  changed_when: _qm_auth_net_connect.rc == 0
+  failed_when: _qm_auth_net_connect.rc != 0 and 'already exists in network' not in _qm_auth_net_connect.stderr
+  when: "'auth' in qm_services"
+
 # qm's containers are created by plain `docker run` with no Traefik labels, so
 # the docker provider will never see them. This is what the file provider added
 # to stacks/core-infra/docker-compose.yml is for.

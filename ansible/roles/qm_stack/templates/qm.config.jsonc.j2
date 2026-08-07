@@ -37,6 +37,15 @@
       // Set, so the broker does not also demand AUTH_ALLOWED_EMAILS.
       "AUTH_ALLOWED_EMAIL_DOMAIN": {{ qm_auth_allowed_email_domain | to_json }}{% endif %}
 
+    }{% endif %}{% if 'auth' in qm_services and 'portal' in qm_services %},
+    // env.<service> wins over the backend's own wiring, which points these at
+    // http://auth:8080 -- a host the portal's boot check rejects as public.
+    // See qm_auth_alias in defaults; the role adds the matching network alias.
+    "portal": {
+      "AUTH_BROKER_UPSTREAM": {{ ('http://' ~ qm_auth_alias ~ ':8080') | to_json }},
+      "OIDC_TOKEN_ENDPOINT": {{ ('http://' ~ qm_auth_alias ~ ':8080/token') | to_json }},
+      "OIDC_USERINFO_ENDPOINT": {{ ('http://' ~ qm_auth_alias ~ ':8080/userinfo') | to_json }},
+      "OIDC_JWKS_URI": {{ ('http://' ~ qm_auth_alias ~ ':8080/.well-known/jwks.json') | to_json }}
     }{% endif %}
 
   },
