@@ -29,10 +29,33 @@ qm_base_port: 18080
 
 # Services to run. "core" is mandatory; "auth" requires "portal". The CLI's own
 # docker scaffold ships only ["core", "web-ui"] -- with no portal there is no
-# public front door for Traefik to route, so we add portal + auth. "admin" is
-# left out on purpose: it is another container and another port for a UI this
-# deployment does not route.
-qm_services: ["core", "web-ui", "portal", "auth"]
+# public front door for Traefik to route, so we add portal + auth.
+#
+# LANDMINE: "admin" is not optional either, despite not being routed. The portal
+# mounts /admin and decides whether you may see it by calling
+# ADMIN_UPSTREAM/api/whoami (plugins/portal/src/index.ts). The docker backend
+# only sets ADMIN_UPSTREAM when "admin" is in this list; without it the portal
+# falls back to http://localhost:8090, the probe fails, and every admin lands on
+# "Admin is temporarily unavailable" -- which is deliberately NOT the same page
+# as "you are not an admin", so it reads like an outage. It costs one container
+# and host port 18083 (bound like core/web-ui: open on the host, closed by the
+# cloud firewall -- see the threat model).
+qm_services: ["core", "web-ui", "admin", "portal", "auth"]
+
+# Who gets org_admin on first boot, as "principal:org_admin[,principal:org_admin]"
+# (the principal is the verified sign-in email). Core seeds admin_grants from
+# this ONLY while the table is empty; afterwards grants are managed in the admin
+# UI and this is ignored. With no grant nobody can open /admin and the harness
+# approval below is skipped. Deliberately empty here -- pass the real value with
+# -e (this deployment keeps it in stash under secrets/qm-admin-grants).
+qm_admin_grants: ""
+
+# Harnesses the org may pick in the web chat. qm stores this in Postgres
+# (approved_harness_configs) and defaults to [HARNESS] -- i.e. pi alone -- so
+# without this the picker lists one entry even though the core image already
+# ships all four CLIs. Applied over the admin API after `qm up`; needs
+# qm_admin_grants. "mock" is a canned-text harness, never approve it.
+qm_approved_harnesses: ["pi", "claude", "codex", "opencode"]
 
 # --- Secrets you should really supply -----------------------------------
 # Both of these are HARD-REQUIRED by `qm up`: it refuses to start core/auth if
@@ -42,6 +65,22 @@ qm_services: ["core", "web-ui", "portal", "auth"]
 # answers, but model calls and sign-in emails fail with 401 until you set the
 # real value and re-run. The playbook prints a warning when a placeholder is used.
 qm_anthropic_api_key: ""
+
+# --- Optional harness credentials ---------------------------------------
+# Never generated, never placeholdered: an invented key is worse than none,
+# because qm advertises a harness's models only when it believes the provider
+# key is present. Both are preserved across re-runs from the file on disk, like
+# every other value, so pasting one in by hand survives.
+#
+# The codex harness runs the OpenAI CLI and cannot do browser OAuth in a
+# container, so without this codex is approved but offers no models.
+qm_openai_api_key: ""
+# Optional: lets the claude harness bill an Anthropic subscription instead of
+# ANTHROPIC_API_KEY. Rides in env.core, NOT .env -- qm's docker backend only
+# forwards names it knows as secrets and drops the rest (see the README), and
+# CLAUDE_CODE_OAUTH_TOKEN is not one of them. That is why qm.config.jsonc is
+# written 0640.
+qm_claude_code_oauth_token: ""
 
 # "resend" or "smtp" -- the auth broker's email transport. This is validated at
 # config-parse time whenever "auth" is enabled, so it can never be empty.

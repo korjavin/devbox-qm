@@ -30,7 +30,7 @@ Other things you should know before running it:
 * **cloudflared is trust-on-first-use.** The `cloudflared-linux-amd64` binary is sha256-verified against `cloudflared_sha256` before landing in `~/.local/bin`, but Cloudflare publishes no checksum or signature file — the hash was recorded from a download. It defends against *later* tampering, not against a compromise at the moment of recording.
 * **Portainer holds a read-write `docker.sock`**, which is root on the host. It sits behind Traefik basic auth, but a Portainer compromise is still full host compromise. A socket-proxy was considered and declined *for Portainer specifically* — it needs broad socket access to manage stacks at all. Traefik is the opposite case and **no longer touches the socket**: it reads the container list through a default-deny `docker-socket-proxy` (`CONTAINERS=1`, everything else off) on an internal network.
 * **Membership in the `docker` group is still root-equivalent.** `docker run -v /:/host` is a short path from the agent to host root. Closing that needs rootless Docker, which this repo does not do.
-* **The qm stack inherits all of the above, and adds its own.** `ANTHROPIC_API_KEY` and `RESEND_API_KEY` are hard-required by `qm up`, so when you do not supply them the role writes a **random placeholder** rather than failing the provision: the portal comes up and answers, but model calls 401 and no sign-in email is ever delivered. The playbook prints a warning naming each one. Separately, `qm up` publishes core on host port `18080` and web-ui on `18082` bound to `0.0.0.0` — the qm CLI offers no way to bind them to loopback. Nothing but the cloud firewall (which opens only 22/80/443 and the mosh range) stands between core's API and the internet. **If you change `allowed_ssh_cidrs` or the firewall rules, check those two ports.**
+* **The qm stack inherits all of the above, and adds its own.** `ANTHROPIC_API_KEY` and `RESEND_API_KEY` are hard-required by `qm up`, so when you do not supply them the role writes a **random placeholder** rather than failing the provision: the portal comes up and answers, but model calls 401 and no sign-in email is ever delivered. The playbook prints a warning naming each one. Separately, `qm up` publishes core on host port `18080`, web-ui on `18082` and admin on `18083`, all bound to `0.0.0.0` — the qm CLI offers no way to bind them to loopback. Nothing but the cloud firewall (which opens only 22/80/443 and the mosh range) stands between core's API and the internet. **If you change `allowed_ssh_cidrs` or the firewall rules, check those three ports.** `18083` is the newest of them: the admin surface is reachable there without the portal's sign-in in front of it, though it still refuses anything without a portal-identity token signed with `PORTAL_IDENTITY_SECRET`.
 * **SSH is open to the internet by default.** `allowed_ssh_cidrs` exists but defaults to `["0.0.0.0/0", "::/0"]` — it is opt-in hardening, not a fix on its own. Password auth is off and fail2ban is installed (`harden_ssh: true`, [`ansible/roles/system/defaults/main.yml`](ansible/roles/system/defaults/main.yml)).
 
 > A previous `claude-ivan` "sandbox" alias was removed: its `bwrap --dev-bind / /` bind-mounted the whole filesystem read-write and only swapped `~/.claude`. It read like isolation and was not. Nothing replaced it — there is no sandbox here.
@@ -101,6 +101,7 @@ Other things you should know before running it:
 │       ├── user_dotfiles/    # Optionally clones YOUR nvim / skills / yadm repos (off by default)
 │       ├── infra_stacks/     # Generates /opt/infra/.env, deploys Traefik + Portainer + stash
 │       └── qm_stack/         # Scaffolds + deploys the qm application stack (off unless qm_host is set)
+│           └── files/qm-admin-bootstrap.mjs  # Reconciles admin grants + the harness picker over core's admin API
 └── stacks/                   # Docker Compose Stacks
     └── core-infra/           # Traefik v3 + Portainer CE + stash (see .env.example)
 ```
@@ -292,6 +293,7 @@ A single un-doubled `$` in `PORTAINER_BASIC_AUTH` lets compose interpolate the b
 3. **Templates `.env` at mode `0600`**, generating every required secret and *reading the previous values back out of the file first*, exactly like [`roles/infra_stacks`](ansible/roles/infra_stacks/templates/env.j2) does for `STASH_SECRETS_KEY`. **A re-run never rotates a secret**, and a real API key you paste in by hand survives.
 4. **`qm up`** — pulls the digest-pinned images from the package's `manifest.json` and reconciles the stack. Re-run safe (it force-recreates everything; Postgres and its password are preserved).
 5. **`docker network connect traefik_proxy qm-<org>-portal`**, then templates the Traefik file-provider route.
+6. **Reconciles the org config that only lives in Postgres** — the admin grants and the harness picker. See [Admins and the harness picker](#admins-and-the-harness-picker).
 
 ### Ports
 
@@ -302,6 +304,7 @@ A single un-doubled `$` in `PORTAINER_BASIC_AUTH` lets compose interpolate the b
 | core | `qm-<org>-core` | 18080 | no |
 | portal | `qm-<org>-portal` | 18081 | **yes — `https://$qm_host`** |
 | web-ui | `qm-<org>-web-ui` | 18082 | no (the portal proxies it) |
+| admin | `qm-<org>-admin` | 18083 | no (the portal proxies it at `/admin/*`) |
 | auth | `qm-<org>-auth` | *(none)* | no (the portal proxies it at `/idp/*`) |
 | postgres | `qm-<org>-pg` | *(none)* | no |
 
@@ -325,10 +328,32 @@ ansible-playbook -i inventory.ini playbook.yml \
   -e qm_host=qm.yourdomain.com \
   -e qm_anthropic_api_key=sk-ant-... \
   -e qm_resend_api_key=re_... \
-  -e qm_auth_allowed_email_domain=yourdomain.com
+  -e qm_auth_allowed_email_domain=yourdomain.com \
+  -e qm_admin_grants=you@yourdomain.com:org_admin
 ```
 
 Who may sign in is not optional — the broker refuses to start without an allow-list, since otherwise anybody with an inbox could sign in. Set `qm_auth_allowed_email_domain`, or leave it and let `qm_auth_allowed_emails` default to your `acme_email`.
+
+### Admins and the harness picker
+
+Two things the deployment needs are **not** in any file, env var or CLI flag: who is an org admin, and which agent harnesses the web chat may offer. They are rows in qm's Postgres, and the only writer is core's admin API. The role reconciles both with [`files/qm-admin-bootstrap.mjs`](ansible/roles/qm_stack/files/qm-admin-bootstrap.mjs) after `qm up`.
+
+**Admins.** `qm_admin_grants` (format `someone@example.com:org_admin,other@example.com:org_admin`) is rendered into `env.core.ADMIN_GRANTS`. Core seeds the `admin_grants` table from it — but **only while that table is empty**. Change it later and nothing happens: the box has already booted, the seed is inert, and the newly listed person quietly gets nothing. The role closes that gap by granting any listed principal that is missing one, acting as a listed principal that already has one. Bootstrapping from *zero* admins is impossible by design; if none of them is an admin the role prints a warning and moves on (approve from the admin UI, or revoke every grant and re-run to let the seed fire again).
+
+**Why `admin` is in `qm_services`.** The portal mounts `/admin` and decides whether to show it by calling `ADMIN_UPSTREAM/api/whoami`. The docker backend only sets `ADMIN_UPSTREAM` when `admin` is in `services`; without it the portal falls back to `http://localhost:8090`, the probe fails, and every admin gets **"Admin is temporarily unavailable"** — deliberately a *different* page from "you don't have admin access", so it reads like an outage rather than a missing container. It costs one container and host port 18083.
+
+**Harnesses.** qm ships four: `pi` (the default, `env.core.HARNESS`), plus `claude`, `codex` and `opencode`. **The CLIs are already in the `core` image** — the harness adapters spawn them as child processes of core, and `ghcr.io/yc-software/qm/core` bundles `@anthropic-ai/claude-agent-sdk` (which vendors the `claude` binary), `@openai/codex` and `opencode-ai` in `/app/node_modules`. Nothing needs building or pulling. What is missing is consent: `approved_harness_configs` defaults to `[HARNESS]`, so the picker lists `pi` alone. `qm_approved_harnesses` sets it.
+
+Approving a harness does not pay for it. Model lists are filtered by which provider keys core has:
+
+| Harness | Needs | Without it |
+|---|---|---|
+| `pi`, `claude`, `opencode` | `qm_anthropic_api_key` | no models |
+| `codex` | `qm_openai_api_key` | approved, but the picker offers **zero** models |
+
+`qm_openai_api_key` is deliberately **never** generated as a placeholder the way `ANTHROPIC_API_KEY` is — qm advertises a harness's models based on whether the key is *present*, so a random placeholder would offer models that 401 on every turn. Unset means the line is omitted from `.env` entirely. `qm_claude_code_oauth_token` (optional, lets the claude harness bill an Anthropic subscription instead of the API key) rides in `env.core` rather than `.env`, because qm's docker backend only forwards `.env` names it knows as secrets and that is not one of them — which is also why `qm.config.jsonc` is written `0640`.
+
+None of this needs a counterpart in `bin/update-tools`: unlike the `docker.js` patch, it is durable state in Postgres, so `qm up` and an npm reinstall cannot undo it.
 
 ### Landmines the role works around
 
@@ -336,7 +361,8 @@ Who may sign in is not optional — the broker refuses to start without an allow
 * **The portal rejects the docker backend's own auth wiring (upstream bug).** qm hardcodes the broker upstream as `http://auth:8080`, but the portal image refuses to boot unless `AUTH_BROKER_UPSTREAM` is lexically private (`localhost`, `*.internal`, `*.local`, `*.flycast`, RFC1918) — so `qm up` dies with `portal refusing to start`. Upstream never hits it: the CLI's own docker scaffold ships neither portal nor auth, and `env.portal` overrides are rejected at config-parse time. The role therefore **installs the CLI into `~/qm-deploy` and rewrites that one string** to `qm_auth_alias` (default `auth.internal`), then attaches the auth container to `traefik_proxy` under that alias so the name resolves. `update-tools qm` re-applies both. Drop it once upstream fixes the backend.
 * **A freshly scaffolded qm directory cannot `qm up`.** The docker target *requires* `sandbox.app`, and `qm up` then throws unless `sandbox.image` is pinned by digest. The supported fix is `qm sandbox publish`, which needs `docker buildx` plus a push-authorised registry (or `flyctl`). The role instead pins `qm_sandbox_image` to the `sandbox-base` digest the published package already ships. That satisfies the check and boots core; **agents cannot actually spawn sandboxes with it** — run `qm sandbox publish` and re-run the playbook to get that.
 * **`qm doctor` is not run.** On the docker target it insists on `flyctl` with a logged-in Fly account, and additionally makes live calls to Anthropic, Resend and Fly. `qm up` does not run it either, and does its own required-secret checks.
-* **The CLI's docker scaffold ships `services: ["core", "web-ui"]`** — no portal, so nothing to route. The role sets `core, web-ui, portal, auth`. `admin` is deliberately left out.
+* **The CLI's docker scaffold ships `services: ["core", "web-ui"]`** — no portal, so nothing to route. The role sets `core, web-ui, admin, portal, auth`; `admin` is not optional either, see [above](#admins-and-the-harness-picker).
+* **`ADMIN_GRANTS` is a first-boot seed, not a setting.** Editing it on a running deployment grants nobody. The role reconciles the difference over the admin API.
 * **Only names qm recognises as secrets may appear in `.env`.** Anything else is silently dropped and never reaches a container; non-secret settings go in `env.<service>` in `qm.config.jsonc`.
 * **`AUTH_SIGNING_JWK` is required but `qm init` does not generate it** (it only mints the `openssl rand -hex 32` kind). The role mints the P-256 JWK itself with the CLI's own command.
 * **Node 24.** `@yc-software/qm` declares `engines.node: ">=24.0.0"` and hard-fails below it, which is why `node_major` is 24 and not 22.
