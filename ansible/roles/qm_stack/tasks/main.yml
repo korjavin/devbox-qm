@@ -56,6 +56,15 @@
   when: _qm_env_stat.stat.exists
   no_log: true
 
+# `qm init` always leaves one behind, so this exists from the first run onwards.
+# Read for the same reason as .env: one credential can only live here (see
+# qm_claude_code_oauth_token) and must survive a re-run that does not pass it.
+- name: Read the existing qm.config.jsonc
+  slurp:
+    src: "{{ qm_deploy_dir }}/qm.config.jsonc"
+  register: _qm_cfg_slurp
+  no_log: true
+
 # Same contract as roles/infra_stacks: generated secrets are read back out of
 # the file on disk and reused verbatim, so a re-run never rotates them.
 # Rotating these invalidates live portal sessions, every stored connector
@@ -95,6 +104,31 @@
   no_log: true
   when: not _qm_existing_jwk
 
+# Same read-back contract as the generated secrets above, minus the minting:
+# these are optional, and a random placeholder would be actively harmful (qm
+# decides which harnesses have models by whether the provider key is set). Unset
+# stays unset and the templates omit the line entirely. They come from different
+# files because qm's docker backend only forwards .env names it recognises as
+# secrets, and CLAUDE_CODE_OAUTH_TOKEN is not one -- it has to ride in env.core.
+- name: Preserve the optional harness credentials already on the host
+  set_fact:
+    _qm_optional: "{{ _qm_optional | default({}) | combine({item.name: (item.passed or _found)}) }}"
+  vars:
+    _text:
+      env: "{{ _qm_env_slurp.content | default('') | b64decode }}"
+      cfg: "{{ _qm_cfg_slurp.content | default('') | b64decode }}"
+    _found: "{{ _text[item.file] | regex_search(item.re, '\\1', multiline=True) | default([], true) | join }}"
+  loop:
+    - name: OPENAI_API_KEY
+      passed: "{{ qm_openai_api_key }}"
+      file: env
+      re: '^OPENAI_API_KEY=(.+)$'
+    - name: CLAUDE_CODE_OAUTH_TOKEN
+      passed: "{{ qm_claude_code_oauth_token }}"
+      file: cfg
+      re: '"CLAUDE_CODE_OAUTH_TOKEN":\s*"([^"]+)"'
+  no_log: true
+
 - name: Settle AUTH_SIGNING_JWK
   set_fact:
     _qm_signing_jwk: "{{ _qm_existing_jwk or _qm_minted_jwk.stdout }}"
@@ -122,7 +156,12 @@
     dest: "{{ qm_deploy_dir }}/qm.config.jsonc"
     owner: "{{ devbox_user }}"
     group: "{{ devbox_user }}"
-    mode: '0644'
+    # 0640, not 0644: env.core can carry CLAUDE_CODE_OAUTH_TOKEN, which qm's
+    # docker backend refuses to forward from .env. Only the qm CLI (running as
+    # devbox_user) reads this file. Same reason for the no_log -- `--diff` would
+    # otherwise print the token.
+    mode: '0640'
+  no_log: true
 
 - name: Template the qm .env
   template:
@@ -179,3 +218,43 @@
     src: traefik-qm.yml.j2
     dest: "{{ traefik_dynamic_dir }}/qm.yml"
     mode: '0644'
+
+# The admin grants and the web chat's harness picker are Postgres-backed org
+# config with no file, env var or CLI knob to set them -- see the header of
+# files/qm-admin-bootstrap.mjs for why, and why it needs an existing admin.
+# Durable, so `qm up` and an npm reinstall cannot undo it: unlike the docker.js
+# patch above, this needs no counterpart in bin/update-tools. Note there are no
+# binaries to install for the extra harnesses -- the published core image
+# already ships the claude, codex and opencode CLIs (see the README); this is
+# the only thing standing between them and the picker.
+#
+# Every input travels in the environment, not argv: the principals are people's
+# email addresses, and argv is world-readable in `ps` and echoed verbatim by
+# Ansible on failure.
+- name: Reconcile the qm admin grants and the approved harnesses
+  script: qm-admin-bootstrap.mjs
+  args:
+    executable: node
+  environment:
+    QM_API: "{{ qm_public_api_url }}"
+    QM_ORG: "{{ qm_org }}"
+    QM_ADMIN_GRANTS: "{{ qm_admin_grants }}"
+    QM_HARNESS_IDS: "{{ qm_approved_harnesses | to_json }}"
+    CORE_SIGNING_SECRET: "{{ _qm_secrets.CORE_SIGNING_SECRET }}"
+    PORTAL_IDENTITY_SECRET: "{{ _qm_secrets.PORTAL_IDENTITY_SECRET }}"
+  register: _qm_admin_bootstrap
+  changed_when: "'RESULT=changed' in _qm_admin_bootstrap.stdout"
+  # rc 2 means "nobody listed is an admin yet" -- a configuration fact the
+  # warning below explains, not a broken run. Anything else is a real failure.
+  failed_when: _qm_admin_bootstrap.rc not in [0, 2]
+  when: qm_admin_grants | length > 0
+
+- name: Warn that the harness picker is left at qm's default
+  debug:
+    msg: >-
+      {{ "qm_admin_grants is empty." if qm_admin_grants | length == 0
+         else _qm_admin_bootstrap.stderr }}
+      The harness picker therefore keeps qm's default and the web chat offers
+      "pi" alone -- even though the core image already ships claude, codex and
+      opencode.
+  when: qm_admin_grants | length == 0 or _qm_admin_bootstrap.rc | default(0) == 2
