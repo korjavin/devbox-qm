@@ -45,6 +45,9 @@
 - name: Reuse the qm secrets already on the host, or generate them
   set_fact:
     _qm_secrets: "{{ _qm_secrets | default({}) | combine({item: (_found or _minted)}) }}"
+    # Which names had no value on disk, so the warning below can tell a freshly
+    # minted placeholder apart from a real key already sitting in .env.
+    _qm_minted_names: "{{ _qm_minted_names | default([]) + ([] if _found else [item]) }}"
   vars:
     _env_text: "{{ _qm_env_slurp.content | default('') | b64decode }}"
     _found: "{{ _env_text | regex_search('^' ~ item ~ '=(.+)$', '\\1', multiline=True) | default([], true) | join }}"
@@ -77,20 +80,21 @@
     _qm_signing_jwk: "{{ _qm_existing_jwk or _qm_minted_jwk.stdout }}"
   no_log: true
 
-- name: Warn about qm API keys that were not supplied
+# Only fires when the key really is a placeholder: nothing was passed in AND
+# nothing was found on disk, so the task above just minted random hex for it.
+- name: Warn about qm API keys that are random placeholders
   debug:
     msg: >-
-      {{ item.name }} was not passed in ({{ item.var }} is empty). The value
-      already in {{ qm_deploy_dir }}/.env is kept, which on a first run is a
-      random placeholder: qm refuses to start without a non-empty value, so the
-      stack boots and the portal answers, but {{ item.breaks }} until you set
-      the real key and re-run the playbook.
+      {{ item.name }} is a generated placeholder ({{ item.var }} was not passed
+      in and {{ qm_deploy_dir }}/.env had no value for it). qm refuses to start
+      without a non-empty value, so the stack boots and the portal answers, but
+      {{ item.breaks }} until you set the real key and re-run the playbook.
   loop:
     - { name: ANTHROPIC_API_KEY, var: qm_anthropic_api_key, breaks: "every model call 401s",
         skip: "{{ qm_anthropic_api_key | length > 0 }}" }
     - { name: RESEND_API_KEY, var: qm_resend_api_key, breaks: "no sign-in email is ever delivered",
         skip: "{{ qm_resend_api_key | length > 0 or qm_email_transport != 'resend' }}" }
-  when: not (item.skip | bool)
+  when: not (item.skip | bool) and item.name in _qm_minted_names
 
 - name: Template qm.config.jsonc
   template:
